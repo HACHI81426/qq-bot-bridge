@@ -257,6 +257,12 @@ async function sendTypingC2C(bot, openid, msgId, msgSeq, seconds = 60) {
   return r.ok;
 }
 
+function sanitizeStreamText(text) {
+  return String(text || '').normalize('NFC')
+    .replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, '')
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\uFFFD]/g, '');
+}
+
 // 流式消息：首片不传 stream_msg_id、由服务端返回；后续片带上，index 递增。
 async function streamOpen(bot, openid, text, msgId, msgSeq) {
   const r = await apiRequest(bot, 'POST', `/v2/users/${openid}/stream_messages`, {
@@ -264,7 +270,7 @@ async function streamOpen(bot, openid, text, msgId, msgSeq) {
     input_state: 1,
     index: 0,
     content_type: 'markdown',
-    content_raw: String(text || ''),
+    content_raw: sanitizeStreamText(text),
     msg_id: msgId,
     msg_seq: msgSeq || 1,
   });
@@ -277,7 +283,7 @@ async function streamChunk(bot, openid, streamId, index, text, final, msgId, msg
     input_state: final ? 10 : 1,
     index,
     content_type: 'markdown',
-    content_raw: String(text || ''),
+    content_raw: sanitizeStreamText(text),
     stream_msg_id: streamId,
     msg_id: msgId,
     msg_seq: msgSeq || 1,
@@ -475,6 +481,7 @@ async function downloadAttachment(bot, att) {
 // ---------- Codex ----------
 const sessions = new Map(); // `${userKey}:${topicId}` -> thread_id
 const liveTurns = new Map();
+const pendingTurns = new Map();
 const running = new Map();  // openid -> boolean
 const activeProcs = new Map(); // openid -> child（当前运行的 Codex 进程）
 const cancelled = new Set();   // openid -> 已请求停止
@@ -910,6 +917,7 @@ async function runCodex(prompt, openid, workDir, threadKey, threadMeta, options)
     try {
       return await appServerTurn({ executable: currentCodexCli(), cwd: workDir, home: options.home, launch: launchCodex,
         prompt, resumeId, route: options.route, timeoutMs, onDelta: options.onDelta, onReady: options.onReady,
+        onCommentary: options.onCommentary,
         onChild: proc => { child = proc; activeProcs.set(openid, proc); } });
     } finally {
       if (activeProcs.get(openid) === child) activeProcs.delete(openid);
@@ -1177,36 +1185,27 @@ async function runBotCommand(spec) {
   return spec.reply.slice(0, 8000);
 }
 
-async function processBotText(bot, prompt, displayText, { chan = null, msgId = null, msgSeq = 1, notifyQQ = false, userKey = `qq:${bot.id}`, inboxFiles = [] } = {}) {
-  const topicId = ensureTopic(bot);
+async function processBotText(bot, prompt, displayText, { chan = null, msgId = null, msgSeq = 1, notifyQQ = false, queued = false, requestedTopicId = null, userKey = `qq:${bot.id}`, inboxFiles = [] } = {}) {
+  const topicId = requestedTopicId || ensureTopic(bot);
+  if (requestedTopicId && (!Object.hasOwn(botTopics(bot).topics, topicId) || botTopics(bot).topics[topicId].archived)) {
+    if (notifyQQ && chan) await chan.send('排队时所在的话题已归档，请重新发送。', msgId, msgSeq).catch(() => {});
+    return { ok: false };
+  }
   const incoming = String(displayText || '').trim();
   const followup = /^追加(?:指令)?(?:\s+(.+))?$/s.exec(incoming);
-  if (followup) {
-    if (!notifyQQ || chan?.kind !== 'c2c' || chan.sender !== bot.owner) return { ok: false, reason: 'unauthorized' };
-    const turn = liveTurns.get(userKey);
-    let reply = '当前没有可追加的 app-server 回合。';
-    if (!followup[1]?.trim() || followup[1].length > 4000) {
-      reply = '请发送「追加 内容」，追加内容最多 4000 字符。';
-    } else if (turn?.topicId === topicId && !cancelled.has(userKey)) {
-      try {
-        await turn.steer(followup[1]);
-        reply = '已追加到当前回合。';
-      } catch {
-        reply = '追加未确认。回合可能已结束或服务未接受本次追加。';
-      }
-    }
-    await chan.send(reply, msgId, msgSeq).catch(() => {});
-    return { ok: reply === '已追加到当前回合。' };
-  }
-  if (running.get(userKey) && !STOP_RE.test(incoming)) {
-    if (notifyQQ && chan) await chan.send('当前话题忙。可发送「追加 内容」尝试追加到当前回合。', msgId, msgSeq).catch(() => {});
-    return { ok: false, reason: 'busy' };
+  if (followup && (!followup[1]?.trim() || followup[1].length > 4000 || !running.get(userKey))) {
+    const reply = followup[1]?.trim() && followup[1].length <= 4000
+      ? '当前没有可追加的 app-server 回合。' : '请发送「追加 内容」，追加内容最多 4000 字符。';
+    if (notifyQQ && chan) await chan.send(reply, msgId, msgSeq).catch(() => {});
+    return { ok: false, reason: 'no-active-turn' };
   }
   // [语音] 前缀只用于聊天记录/面板展示，命令匹配时剥掉，保证"用语音说新话题"也能命中
   const t = String(displayText || '').replace(/^\[语音\]\s*/, '').trim();
-  pushChat(bot, topicId, { role: 'user', text: displayText });
-  appendTranscript(bot, topicId, '用户', displayText);
-  broadcast({ type: 'chat', bot: bot.id, topic: topicId, entry: chatLogs.get(bot.id + ':' + topicId).slice(-1)[0] });
+  if (!queued) {
+    pushChat(bot, topicId, { role: 'user', text: displayText });
+    appendTranscript(bot, topicId, '用户', displayText);
+    broadcast({ type: 'chat', bot: bot.id, topic: topicId, entry: chatLogs.get(bot.id + ':' + topicId).slice(-1)[0] });
+  }
 
   const helpRe = /^(帮助|help|菜单|指令)$/i;
   const newRe = /^新话题(?:\s+(.+))?$/;
@@ -1457,6 +1456,7 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
   }
 
   if (STOP_RE.test(t)) {
+    pendingTurns.delete(userKey);
     const proc = activeProcs.get(userKey);
     if (running.get(userKey)) {
       if (proc) killTree(proc);
@@ -1507,8 +1507,40 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
     return { ok: true, action: 'inbox-add', topic: topicId };
   }
   if (running.get(userKey)) {
-    if (notifyQQ && chan) await chan.send('上一条还在处理，请稍候。', msgId, msgSeq + 1, mdOpts(bot));
-    return { ok: false, reason: 'busy' };
+    if (!notifyQQ || !chan || chan.sender !== bot.owner || chan.kind !== 'c2c' || cancelled.has(userKey)) {
+      return { ok: false, reason: 'busy' };
+    }
+    const active = liveTurns.get(userKey);
+    if (active?.topicId === topicId && !active.operation) {
+      const text = (followup?.[1] ?? prompt)
+        + '\n\n（这是主任务运行中的追问。请先简短回答，再继续原任务；不要改变最终交付要求。）';
+      active.operation = (async () => {
+        await active.steer(text);
+        return active.rotate(msgId, msgSeq);
+      })();
+      try {
+        if (!(await active.operation)) {
+          await chan.send('已追加到当前任务，模型会继续处理。', msgId, msgSeq + 1, mdOpts(bot)).catch(() => {});
+        }
+        return { ok: true, action: 'steer' };
+      } catch (error) {
+        // Only a definitive rejection can safely be queued. A lost acknowledgement can mean accepted.
+        if (!error.rejected) {
+          await chan.send('追加未确认。请查看当前回合，确认后再发送。', msgId, msgSeq + 1).catch(() => {});
+          return { ok: false, reason: 'steer-unconfirmed' };
+        }
+      } finally { active.operation = null; }
+    }
+    const queue = pendingTurns.get(userKey) || [];
+    if (queue.length >= 8) {
+      await chan.send('待处理消息已满，请稍后重试。', msgId, msgSeq + 1).catch(() => {});
+      return { ok: false, reason: 'queue-full' };
+    }
+    queue.push({ bot, prompt: followup?.[1] ?? prompt, text: followup?.[1] ?? displayText, topicId,
+      options: { chan, msgId, msgSeq: msgSeq + 1, notifyQQ, userKey, inboxFiles, queued: true, requestedTopicId: topicId } });
+    pendingTurns.set(userKey, queue);
+    await chan.send('已排队，当前任务结束后继续处理。', msgId, msgSeq).catch(() => {});
+    return { ok: true, action: 'queued' };
   }
   running.set(userKey, true);
   // 「直连」：把收件箱按顺序打包成 prompt，走下面正常的 Codex 通道（含回执、文件、留档）
@@ -1534,32 +1566,26 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
   };
   // 只在 app-server 模式打开 QQ 流式气泡。被动回复须关联原消息。
   const appServer = notifyQQ && chan?.kind === 'c2c' && chan.sender === bot.owner && env.QQ_APP_SERVER === '1';
-  let live = null;
-  let streamId = null;
-  const closeStream = async (tail) => {
-    if (!streamId || !live) return false;
-    streamId = null;
-    return live.abort(tail);
+  const openReplyStream = async (quoteId, quoteSeq, opening) => {
+    if (!quoteId) return null;
+    const id = await streamOpen(bot, chan.target, opening, quoteId, quoteSeq).catch(() => null);
+    return id ? (index, chunk, final) => streamChunk(bot, chan.target, id, index,
+      (index === 1 && chunk ? '\n\n' : '') + chunk, final, quoteId, quoteSeq) : null;
   };
-  if (cfg.qqStream && appServer && msgId) {
-    streamId = await streamOpen(bot, chan.target, '⏳ 正在处理…', msgId, msgSeq).catch(() => null);
-    if (streamId) {
-      const id = streamId;
-      live = pacedQQ({ send: (index, chunk, final) => streamChunk(bot, chan.target, id, index,
-        (index === 1 && chunk ? '\n\n' : '') + chunk, final, msgId, msgSeq) });
-      usedSeq += 1;
-      log(`[${bot.id}] 流式消息已开启`);
-    } else {
-      log(`[${bot.id}] 流式消息不可用，本次回退普通消息`);
-    }
-  }
+  const commentaryMode = env.QQ_NARRATION === '1';
+  const streamEnabled = (cfg.qqStream || commentaryMode) && appServer && msgId;
+  const firstStream = streamEnabled ? await openReplyStream(msgId, msgSeq, '⏳ 正在处理…') : null;
+  const live = streamEnabled ? pacedQQ({ send: firstStream }) : null;
+  let narrations = '';
+  if (firstStream) usedSeq++;
+  const closeStream = async tail => live?.abort(tail) || false;
   // 单聊用"正在输入"状态做存活提示：不产生聊天记录，且把额度让给正文（最多用 2 个提示位）
-  const useTyping = !streamId && !!(notifyQQ && chan && chan.typing && msgId && cfg.pingStyle !== 'text');
+  const useTyping = !firstStream && !!(notifyQQ && chan && chan.typing && msgId && cfg.pingStyle !== 'text');
   const progressPing = () => {
     if (!running.get(userKey)) return;
     const proc = activeProcs.get(userKey);
     if (!proc || proc.exitCode !== null) return;
-    if (streamId) {
+    if (firstStream) {
       // 流式气泡本身就是存活信号，不再额外发提示
     } else if (useTyping && usedSeq < 2) {
       usedSeq += 1;
@@ -1570,7 +1596,7 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
     progressTimer = setTimeout(progressPing, useTyping ? 50000 : 120000);
   };
   if (useTyping) { usedSeq += 1; chan.typing(msgId, msgSeq, 60).catch(() => {}); }
-  if (!streamId) progressTimer = setTimeout(progressPing, useTyping ? 50000 : 120000);
+  if (!firstStream) progressTimer = setTimeout(progressPing, useTyping ? 50000 : 120000);
   try {
     if (cancelled.has(userKey)) throw Error('已取消');
     // 2026-10-11 用户要求：每条消息把「当前话题名」一并带给模型——机器人的 AGENTS.md 里有按话题名分流的规则
@@ -1586,9 +1612,16 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
       { botId: bot.id, topicId, ownerKey: userKey },
       { home: managedDir(BRIDGE_DIR, 'public-codex', 'qq', bot.id),
         route: menuForQQ.allowed(st.topics[topicId]?.modelRoute), appServer,
-        onDelta: delta => live?.push(delta),
+        onDelta: delta => { if (!commentaryMode) live?.push(delta); },
+        onCommentary: text => {
+          if (!commentaryMode || !live || narrations.length >= 1400) return;
+          const line = (narrations ? '\n' : '') + text.trim();
+          narrations += line;
+          live.push(line);
+        },
         onReady: turn => {
-          liveTurns.set(userKey, { ...turn, topicId });
+          liveTurns.set(userKey, { ...turn, topicId, rotate: (quoteId, quoteSeq) =>
+            live?.rotate(() => openReplyStream(quoteId, quoteSeq, '收到追问，正在继续主任务…')) ?? false });
           if (env.QQ_PROGRESS === '1' && usedSeq < replyLimit - 1) {
             void sendSlot('Codex 已开始处理。').catch(() => {});
           }
@@ -1600,6 +1633,7 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
         }
       } }
     );
+    await liveTurns.get(userKey)?.operation?.catch(() => {});
     if (cancelled.has(userKey)) { cancelled.delete(userKey); await closeStream('（已取消）'); return { ok: false, reason: 'cancelled' }; }
     log(`[${bot.id}] codex done, reply length:`, reply.length);
     // 「直连」跑成功才算送出：先留档，再清空队列、退出收件箱模式。
@@ -1625,8 +1659,8 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
     if (notifyQQ && chan) {
       let fallbackText = replyText;
       if (live) {
-        fallbackText = await live.finish(replyText);
-        streamId = null;
+        if (commentaryMode) await live.finish(narrations);
+        else fallbackText = await live.finish(replyText);
       }
       if (fallbackText) {
         const budget = Math.max(1, replyLimit - usedSeq);
@@ -1678,14 +1712,26 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
     running.delete(userKey);
     broadcastStatus(bot);
     liveTurns.delete(userKey);
+    if (pendingTurns.has(userKey)) setImmediate(() => drainQueued(userKey));
   }
+}
+
+async function drainQueued(userKey) {
+  if (running.get(userKey)) return;
+  const queue = pendingTurns.get(userKey);
+  const next = queue?.shift();
+  if (!queue?.length) pendingTurns.delete(userKey);
+  if (!next) return;
+  try { await processBotText(next.bot, next.prompt, next.text, next.options); }
+  catch { log('Queued QQ turn failed'); }
+  if (!running.get(userKey) && pendingTurns.has(userKey)) setImmediate(() => drainQueued(userKey));
 }
 
 const PANEL_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-        <title>QQ Bot Bridge v1.2.0-rc.2</title>
+        <title>QQ Bot Bridge v1.2.0-rc.3</title>
 <style>
 body{font-family:system-ui,"Microsoft YaHei",sans-serif;margin:0;background:#f5f6f8;color:#222}
 header{display:flex;align-items:center;gap:12px;padding:10px 14px;background:#fff;border-bottom:1px solid #e3e5e8}
@@ -1712,7 +1758,7 @@ button.ghost{background:#fff;color:#1f6feb;border:1px solid #1f6feb}
 </head>
 <body>
 <header>
-        <h1>QQ Bot Bridge v1.2.0-rc.2</h1>
+        <h1>QQ Bot Bridge v1.2.0-rc.3</h1>
   <div id="bots"></div>
   <button class="ghost" id="icloud" title="在资源管理器中打开 iCloud Codex 文件夹">打开 iCloud 文件夹</button>
 </header>
@@ -2151,42 +2197,76 @@ function authorUserOpenid(d) {
 }
 
 // ---------- WebSocket gateway ----------
-async function connectGateway(bot) {
+function scheduleGatewayReconnect(bot, policy) {
+  if (bot.reconnectTimer || policy.signal?.aborted) return;
+  const base = bot.reconnectDelay || policy.initialDelay;
+  bot.reconnectDelay = Math.min(base * 2, policy.maxDelay);
+  bot.reconnectTimer = setTimeout(() => {
+    bot.reconnectTimer = null;
+    void connectGateway(bot, policy).catch(() => scheduleGatewayReconnect(bot, policy));
+  }, base + policy.jitter());
+}
+
+async function connectGateway(bot, policy) {
+  if (policy.signal?.aborted) return;
   const gw = await apiGet(bot, '/gateway/bot');
+  if (policy.signal?.aborted) return;
   const gateway = new URL(gw.url);
   if (gateway.protocol !== 'wss:' || !['api.bot.qq.com', 'api.sgroup.qq.com'].includes(gateway.hostname) ||
       gateway.port || gateway.username || gateway.password || gateway.hash) throw Error('Untrusted gateway');
-  bot.ws = new WebSocket(gateway.href);
-  bot.ws.onopen = () => { bot.reconnectDelay = 3000; };
-  bot.ws.onmessage = ev => {
-    try {
-      void handleWsMessage(bot, JSON.parse(ev.data)).catch(() => log('QQ gateway handler failed'));
-    } catch {
-      log('QQ gateway message rejected');
-    }
+  const ws = new policy.Socket(gateway.href);
+  bot.ws = ws;
+  bot.lastSeq = null;
+  let identified = false;
+  const stop = () => {
+    clearTimeout(bot.reconnectTimer);
+    clearInterval(bot.heartbeatTimer);
+    if (bot.ws === ws) ws.close();
   };
-  bot.ws.onclose = ev => {
-    log(`[${bot.id}] ws closed:`, ev.code, ev.reason || '');
+  policy.signal?.addEventListener('abort', stop, { once: true });
+  ws.onmessage = ev => {
+    try {
+      const message = JSON.parse(ev.data);
+      if (message.op === 10 && identified) return;
+      if (message.op === 10) identified = true;
+      if (message.op === 0 && !identified) return;
+      void handleWsMessage(bot, message, ws, policy).catch(() => {
+        if (bot.ws === ws) ws.close(4000, 'gateway handler failed');
+      });
+    } catch { log('QQ gateway message rejected'); }
+  };
+  ws.onclose = () => {
+    policy.signal?.removeEventListener('abort', stop);
+    if (bot.ws !== ws) return;
+    bot.ws = null;
     bot.online = false;
     broadcastStatus(bot);
     clearInterval(bot.heartbeatTimer);
-    setTimeout(() => connectGateway(bot).catch(e => {
-      log(`[${bot.id}] reconnect failed:`, e.message);
-    }), bot.reconnectDelay);
+    bot.heartbeatTimer = null;
+    scheduleGatewayReconnect(bot, policy);
   };
-  bot.ws.onerror = () => {};
+  ws.onerror = () => {};
 }
 
-async function handleWsMessage(bot, msg) {
+export function startQQGateway(bot, options = {}) {
+  const policy = { initialDelay: 3000, maxDelay: 60000, jitter: () => Math.floor(Math.random() * 1000),
+    Socket: WebSocket, ...options };
+  return connectGateway(bot, policy).catch(() => scheduleGatewayReconnect(bot, policy));
+}
+
+async function handleWsMessage(bot, msg, ws, policy) {
+  if (bot.ws !== ws) return;
   switch (msg.op) {
     case 10: {
-      const interval = (msg.d && msg.d.heartbeat_interval) || 45000;
+      const configured = msg.d?.heartbeat_interval;
+      const interval = Number.isInteger(configured) && configured >= 1000 && configured <= 180000 ? configured : 45000;
       clearInterval(bot.heartbeatTimer);
       bot.heartbeatTimer = setInterval(() => {
-        if (bot.ws && bot.ws.readyState === 1) bot.ws.send(JSON.stringify({ op: 1, d: bot.lastSeq }));
+        if (bot.ws === ws && ws.readyState === 1) ws.send(JSON.stringify({ op: 1, d: bot.lastSeq }));
       }, interval);
       const token = await getAccessToken(bot);
-      bot.ws.send(JSON.stringify({
+      if (bot.ws !== ws || ws.readyState !== 1) return;
+      ws.send(JSON.stringify({
         op: 2,
         d: {
           token: `QQBot ${token}`,
@@ -2205,10 +2285,11 @@ async function handleWsMessage(bot, msg) {
         bot.sessionId = msg.d && msg.d.session_id;
         log('QQ gateway ready');
         bot.online = true;
+        bot.reconnectDelay = policy.initialDelay;
         broadcastStatus(bot);
       } else if (msg.t === 'C2C_MESSAGE_CREATE' || msg.t === 'GROUP_AT_MESSAGE_CREATE') {
         // 带上 msg_id：流式 / 引用 / 撤回排查都要它（2026-09-25 加）
-        if (msg.t === 'C2C_MESSAGE_CREATE' && msg.d) {
+        if (bot.online && msg.t === 'C2C_MESSAGE_CREATE' && msg.d) {
           await onChatMessage(bot, msg.d).catch(() => log('QQ message handler failed'));
         }
       } else {
@@ -2233,7 +2314,7 @@ async function main() {
     log('whitelist entries:', cfg.allowedOpenids.length);
   }
   for (const bot of cfg.bots) {
-    if (qqEnabled && bot.owner) connectGateway(bot).catch(() => log('QQ gateway unavailable'));
+    if (qqEnabled && bot.owner) void startQQGateway(bot);
   }
   for (const bot of cfg.bots) ensureTopic(bot);
   for (const bot of cfg.bots) loadTranscriptHistory(bot, ensureTopic(bot));

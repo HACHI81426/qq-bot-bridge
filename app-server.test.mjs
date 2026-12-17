@@ -28,7 +28,33 @@ test('stream rejection keeps the completed reply available as ordinary text', as
   output.push('partial');
   while (!sent.length) await sleep(5);
   assert.equal(await output.finish('partial and final'), 'partial and final');
-  assert.deepEqual(sent, [{ index: 1, text: 'partial', final: false }, { index: 2, text: '', final: true }]);
+  assert.deepEqual(sent, [{ index: 1, text: 'partial', final: false }]);
+});
+
+test('healthy stream rotation closes the original quote and resets fragment index', async () => {
+  const wire = [];
+  const sender = quote => async (index, text, final) => { wire.push({ quote, index, text, final }); return true; };
+  const output = pacedQQ({ send: sender('original'), interval: 10 });
+  output.push('A');
+  while (!wire.length) await sleep(5);
+  assert.equal(await output.rotate(async () => sender('follow-up')), true);
+  output.push('B');
+  while (wire.length < 3) await sleep(5);
+  assert.equal(await output.finish('ABC'), '');
+  assert.deepEqual(wire, [
+    { quote: 'original', index: 1, text: 'A', final: false },
+    { quote: 'original', index: 2, text: '', final: true },
+    { quote: 'follow-up', index: 1, text: 'B', final: false },
+    { quote: 'follow-up', index: 2, text: 'C', final: true }
+  ]);
+});
+
+test('when a final stream packet is rejected, fallback excludes confirmed prefix', async () => {
+  let attempted = false;
+  const output = pacedQQ({ interval: 10, send: async (_index, _text, final) => { attempted = true; return !final; } });
+  output.push('confirmed ');
+  while (!attempted) await sleep(5);
+  assert.equal(await output.finish('confirmed remainder'), 'remainder');
 });
 
 test('official quota RPC distinguishes a supported snapshot from a missing live account', async () => {
@@ -41,27 +67,44 @@ test('official quota RPC distinguishes a supported snapshot from a missing live 
   assert.equal(unknown.status, 'unavailable');
 });
 
-test('ordinary QQ handler sends deltas before completion and steers only the original turn', async () => {
+test('QQ gateway reconnect, quoted stream rotation, ordered remainder, and steer isolation', async () => {
   const dir = await mkdtemp(join(root, 'offline-live-'));
   const trace = join(dir, 'trace.jsonl');
+  const abort = new AbortController();
   try {
     for (const name of ['bridge.mjs', 'dot-local.mjs', 'public-access.mjs', 'app-server.mjs', 'live-qq.mjs',
       'usage-tools.mjs', 'qq-models.mjs', 'panel.html']) await copyFile(join(root, name), join(dir, name));
     await writeFile(join(dir, '.env'), [
-      'QQBOTS_JSON=[{"accountId":"demo","name":"Demo","appId":"fixture-app","clientSecret":"fixture-only"}]',
-      'ALLOWED_OPENIDS=owner', 'CODEX_ENABLED=1', 'QQ_APP_SERVER=1', 'QQ_STREAM=1', 'QQ_PROGRESS=1',
-      'CODEX_TIMEOUT_MS=10000'
+      'QQBOTS_JSON=[{"accountId":"demo","name":"Demo","appId":"fixture-app","clientSecret":"fixture-only","adminOpenid":"owner"},{"accountId":"second","name":"Second","appId":"second-app","clientSecret":"fixture-only","adminOpenid":"other"}]',
+      'ALLOWED_OPENIDS=owner,other', 'CODEX_ENABLED=1', 'QQ_APP_SERVER=1', 'QQ_STREAM=1', 'QQ_PROGRESS=1',
+      'CODEX_TIMEOUT_MS=12000'
     ].join('\n'));
     const bridge = await import(pathToFileURL(join(dir, 'bridge.mjs')).href);
-    const replies = [];
+    const replies = [], sockets = [];
+    let gateways = 0, failedPart = false, streamCount = 0;
+    class FakeQQ {
+      readyState = 1;
+      constructor(url) { assert.equal(url, 'wss://api.bot.qq.com/ws'); sockets.push(this); }
+      receive(op, fields) { this.onmessage({ data: JSON.stringify({ op, ...fields }) }); }
+      send(raw) {
+        const message = JSON.parse(raw);
+        if (message.op === 2) this.receive(0, { t: 'READY', s: 1 });
+      }
+      close() { this.readyState = 3; this.onclose(); }
+    }
     const prior = globalThis.fetch;
     globalThis.fetch = async (url, options) => {
-      if (url === 'https://bots.qq.com/app/getAppAccessToken') {
-        return Response.json({ access_token: 'fixture', expires_in: 7200 });
+      if (url.endsWith('/getAppAccessToken')) return Response.json({ access_token: 'fixture', expires_in: 7200 });
+      if (url.endsWith('/gateway/bot')) {
+        if (++gateways === 3) return Response.json({}, { status: 503 });
+        return Response.json({ url: 'wss://api.bot.qq.com/ws' });
       }
-      assert.match(url, /^https:\/\/api\.bot\.qq\.com\/v2\/users\/owner\//);
-      replies.push({ ...JSON.parse(options.body), at: Date.now() });
-      return Response.json({ id: 'fixture-stream' });
+      assert.match(url, /^https:\/\/api\.bot\.qq\.com\/v2\/users\/(?:owner|other)\//);
+      const data = JSON.parse(options.body);
+      const failed = !failedPart && data.msg_id === 'original' && data.content_raw?.includes('待续接');
+      replies.push({ ...data, failed, at: Date.now() });
+      if (failed) { failedPart = true; return Response.json({ code: 40034020 }, { status: 400 }); }
+      return Response.json({ id: data.index === 0 ? 'stream-' + ++streamCount : 'fixture-reply' });
     };
     let launches = 0;
     bridge.useOfflineCodex((_, args, options) => {
@@ -70,40 +113,70 @@ test('ordinary QQ handler sends deltas before completion and steers only the ori
       assert.equal(options.env.DEEPSEEK_API_KEY, undefined);
       return spawn(process.execPath, [fixture, trace], options);
     });
+    async function until(check) {
+      for (let i = 0; i < 450; i++) {
+        const value = check();
+        if (value) return value;
+        await sleep(10);
+      }
+      assert.fail('Expected a gateway event or QQ reply');
+    }
     try {
-      const send = (id, content, owner = 'owner') => bridge.onChatMessage(bridge.bots[0],
-        { id, content, author: { user_openid: owner } });
-      const first = send('original', '请开始');
-      for (let i = 0; i < 220 && !replies.some(r => r.content_raw?.includes('第一段')); i++) await sleep(10);
-      const partial = replies.find(r => r.content_raw?.includes('第一段'));
-      assert.equal(partial?.input_state, 1);
-      assert.equal(replies.some(r => r.input_state === 10), false);
-      await send('foreign', '追加 未授权', 'other');
-      await send('reject', '追加 拒绝');
-      await send('wrong', '追加 错误回合');
-      await send('followup', '追加 在当前回合继续');
-      await first;
-      await send('ended', '追加 结束后追加');
-      await send('usage', '查用量');
+      for (const bot of bridge.bots) {
+        await bridge.startQQGateway(bot, { Socket: FakeQQ, signal: abort.signal, initialDelay: 10, maxDelay: 30, jitter: () => 0 });
+        sockets.at(-1).receive(10, { d: { heartbeat_interval: 45000 } });
+      }
+      let seq = 1;
+      function emit(socket, id, content, owner = 'owner', reference) {
+        socket.receive(0, { t: 'C2C_MESSAGE_CREATE', s: ++seq, d: {
+          id, content, author: { user_openid: owner }, message_reference: reference
+        } });
+      }
+      const firstSocket = sockets[0];
+      emit(firstSocket, 'original', '请开始');
+      const partial = await until(() => replies.find(r => r.content_raw?.includes('第一段')));
+      assert.equal(partial.input_state, 1);
+      firstSocket.close();
+      await until(() => sockets[2]);
+      assert.equal(gateways, 4);
+      const replacement = sockets[2];
+      replacement.receive(10, { d: { heartbeat_interval: 45000 } });
+      emit(firstSocket, 'stale', '过期连接');
+      emit(replacement, 'original', '重复事件');
+      emit(replacement, 'foreign', '冒用追加', 'other');
+      emit(sockets[1], 'isolated', '追加 另一个机器人', 'other');
+      await until(() => failedPart);
+      emit(replacement, 'reject', '拒绝');
+      await until(() => replies.find(r => r.msg_id === 'reject' && JSON.stringify(r).includes('已排队')));
+      emit(replacement, 'wrong', '错误回合');
+      await until(() => replies.find(r => r.msg_id === 'wrong' && JSON.stringify(r).includes('追加未确认')));
+      emit(replacement, 'followup', '在当前回合继续', 'owner', { message_id: 'untrusted-reference' });
+      const rotated = await until(() => replies.find(r => r.msg_id === 'followup' && r.index === 0));
+      assert.equal(rotated.stream_msg_id, undefined);
+      const second = await until(() => replies.find(r => r.msg_id === 'followup' && r.input_state === 1 &&
+        r.content_raw?.includes('同一回合')));
+      assert.equal(second.index, 1);
+      assert.match(second.content_raw, /待续接的正文/);
+      assert.doesNotMatch(second.content_raw, /第一段/);
+      await until(() => replies.find(r => r.msg_id === 'followup' && r.input_state === 10));
+      await until(() => replies.find(r => r.msg_id === 'reject' && JSON.stringify(r).includes('排队续接完成')));
+      assert.equal(launches, 2);
       const events = (await readFile(trace, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-      const start = events.find(e => e.method === 'turn/start');
+      const starts = events.filter(e => e.method === 'turn/start');
       const finish = events.find(e => e.method === 'turn/completed');
       const steers = events.filter(e => e.method === 'turn/steer');
-      assert.equal(launches, 1);
+      assert.equal(starts.length, 2);
       assert.equal(steers.length, 3);
-      assert.ok(steers.every(e => e.turnId === start.turnId && e.threadId === start.threadId));
-      const second = replies.find(r => r.input_state === 1 && r.content_raw?.includes('同一回合'));
-      assert.ok(start.at <= partial.at && partial.at < second.at && second.at < finish.at);
-      assert.ok(second.at - partial.at >= 700);
-      assert.ok(replies.some(r => r.input_state === 10 && r.at >= finish.at));
+      assert.ok(steers.every(e => e.turnId === starts[0].turnId && e.threadId === starts[0].threadId));
+      assert.ok(starts[0].at <= partial.at && partial.at < rotated.at && rotated.at < second.at && second.at < finish.at);
+      assert.ok(replies.some(r => r.msg_id === 'isolated' && JSON.stringify(r).includes('没有可追加')));
+      assert.equal(replies.some(r => ['foreign', 'stale', 'untrusted-reference'].includes(r.msg_id)), false);
       assert.equal(JSON.stringify(replies).includes('must never appear'), false);
-      assert.equal(JSON.stringify(replies).includes('foreign thread'), false);
-      for (const [id, text] of [['reject', '追加未确认'], ['wrong', '追加未确认'],
-        ['followup', '已追加到当前回合'], ['ended', '没有可追加'], ['usage', '输入 19']]) {
-        assert.ok(replies.some(r => r.msg_id === id && JSON.stringify(r).includes(text)), id);
-      }
-      assert.equal(replies.some(r => r.msg_id === 'foreign'), false);
-      console.log('fixture timing ms from turn/start:', [partial.at, second.at, finish.at].map(at => at - start.at).join(', '));
-    } finally { globalThis.fetch = prior; }
+      const delivered = replies.filter(r => !r.failed).map(r => r.content_raw || r.markdown?.content || r.content || '').join('');
+      assert.equal(delivered.split('第一段').length - 1, 1);
+      assert.equal(delivered.split('待续接的正文').length - 1, 1);
+      console.log('fixture ms from turn/start (first delta, rotation, recovered delta, completion):',
+        [partial.at, rotated.at, second.at, finish.at].map(at => at - starts[0].at).join(', '));
+    } finally { abort.abort(); globalThis.fetch = prior; }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });

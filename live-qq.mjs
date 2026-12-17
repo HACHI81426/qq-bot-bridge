@@ -34,9 +34,10 @@ export function liveTextFilter() {
 
 export function pacedQQ({ send, interval = 850, chunkSize = 420, cap = 1700 }) {
   const filter = liveTextFilter();
-  let pending = '', delivered = '', index = 0, timer = null, working = null, failed = false, closing = false;
+  let pending = '', delivered = '', index = 0, timer = null, working = null, closing = false, rotating = false;
+  let windowStart = 0;
   function schedule() {
-    if (timer || working || closing || failed || !pending) return;
+    if (timer || working || closing || rotating || !send || !pending) return;
     timer = setTimeout(() => { timer = null; pump(); }, interval);
   }
   function safeSlice(text, size) {
@@ -44,7 +45,7 @@ export function pacedQQ({ send, interval = 850, chunkSize = 420, cap = 1700 }) {
     return /[\uD800-\uDBFF]$/.test(part) ? part.slice(0, -1) : part;
   }
   async function transmit(chunk, final) {
-    try { return Boolean(await send(++index, chunk, final)); } catch { return false; }
+    try { return Boolean(send && await send(++index, chunk, final)); } catch { return false; }
   }
   function pump() {
     const chunk = safeSlice(pending, chunkSize);
@@ -52,17 +53,31 @@ export function pacedQQ({ send, interval = 850, chunkSize = 420, cap = 1700 }) {
     pending = pending.slice(chunk.length);
     working = transmit(chunk, false).then(ok => {
       if (ok) delivered += chunk;
-      else failed = true;
+      else { pending = chunk + pending; send = null; }
     }).finally(() => { working = null; schedule(); });
   }
   return {
     push(delta) {
-      if (closing || failed) return;
+      if (closing) return;
       const part = filter(delta);
       // In-flight text is bounded by one chunk in addition to pending text.
-      const remaining = cap - delivered.length - pending.length - (working ? chunkSize : 0);
+      const remaining = cap - (delivered.length - windowStart) - pending.length - (working ? chunkSize : 0);
       if (remaining > 0) pending += safeSlice(part, remaining);
       schedule();
+    },
+    async rotate(open) {
+      if (closing || rotating) return false;
+      rotating = true;
+      clearTimeout(timer);
+      timer = null;
+      await working;
+      if (send) await transmit('', true);
+      send = await open().catch(() => null);
+      index = 0;
+      windowStart = delivered.length;
+      rotating = false;
+      schedule();
+      return Boolean(send);
     },
     async abort(status) {
       closing = true;
@@ -77,9 +92,9 @@ export function pacedQQ({ send, interval = 850, chunkSize = 420, cap = 1700 }) {
       const consistent = text.startsWith(delivered);
       const rest = consistent ? text.slice(delivered.length) : '';
       // Long replies continue in regular messages rather than overflowing the stream.
-      const final = !failed && consistent && rest.length <= chunkSize && text.length <= cap ? rest : '';
+      const final = send && consistent && rest.length <= chunkSize && text.length - windowStart <= cap ? rest : '';
       const closed = await transmit(final, true);
-      return closed && !failed && consistent ? rest.slice(final.length) : text;
+      return consistent ? rest.slice(closed ? final.length : 0) : text;
     }
   };
 }

@@ -67,7 +67,7 @@ export function openAppServer({ executable, cwd, home, launch = spawn, onEvent =
       if (!operation) return;
       pending.delete(msg.id);
       clearTimeout(operation.timer);
-      if (msg.error) operation.reject(Error('App-server rejected request'));
+      if (msg.error) operation.reject(Object.assign(Error('App-server rejected request'), { rejected: true }));
       else {
         try {
           operation.accept?.(msg.result);
@@ -82,7 +82,7 @@ export function openAppServer({ executable, cwd, home, launch = spawn, onEvent =
   child.on('close', () => { fail(); closeResolve(); });
   onChild?.(child);
   async function initialize() {
-    await request('initialize', { clientInfo: { name: 'qq-bot-bridge', version: '1.2.0-rc.2' },
+    await request('initialize', { clientInfo: { name: 'qq-bot-bridge', version: '1.2.0-rc.3' },
       capabilities: { experimentalApi: false } });
     write({ method: 'initialized' });
   }
@@ -97,6 +97,7 @@ export async function appServerTurn(options) {
   let threadId, turnId, terminal, steerPending = false, starting = false;
   let completed, rejectTurn, usage = null, outputSize = 0;
   const items = new Map();
+  const commentaryItems = new Set();
   const early = [];
   const finished = new Promise((resolve, reject) => { completed = resolve; rejectTurn = reject; });
   void finished.catch(() => {});
@@ -111,14 +112,21 @@ export async function appServerTurn(options) {
       return;
     }
     if ((params.turnId ?? params.turn?.id) !== turnId) return;
-    if (method === 'item/agentMessage/delta' && identifier(params.itemId) && typeof params.delta === 'string') {
+    if (method === 'item/started' && params.item?.type === 'agentMessage' &&
+        params.item.phase === 'commentary' && identifier(params.item.id)) {
+      commentaryItems.add(params.item.id);
+    } else if (method === 'item/agentMessage/delta' && identifier(params.itemId) && typeof params.delta === 'string') {
       outputSize += params.delta.length;
       if (outputSize > 200000) { void session.close(); return; }
+      if (commentaryItems.has(params.itemId)) return;
       items.set(params.itemId, (items.get(params.itemId) || '') + params.delta);
       options.onDelta?.(params.delta);
     } else if (method === 'item/completed' && params.item?.type === 'agentMessage' &&
       identifier(params.item.id) && typeof params.item.text === 'string') {
-      items.set(params.item.id, params.item.text.slice(0, 12000));
+      if (params.item.phase === 'commentary' || commentaryItems.has(params.item.id)) {
+        items.delete(params.item.id);
+        options.onCommentary?.(params.item.text.slice(0, 1000));
+      } else items.set(params.item.id, params.item.text.slice(0, 12000));
     } else if (method === 'thread/tokenUsage/updated') {
       const last = params.tokenUsage?.last;
       usage = tokenUsage({ input_tokens: last?.inputTokens, cached_input_tokens: last?.cachedInputTokens,

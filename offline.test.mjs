@@ -221,7 +221,7 @@ test('QQ exec compatibility: progress, refused steer, attachments and restart re
     " await send('model','选模'); await send('number','1'); await send('effort','2');",
     " const first=send('first','hello');",
     " for(let i=0;i<100&&!seen.length;i++) await sleep(5);",
-    " await send('plus','追加 继续'); await first;",
+    " await first; await send('plus','追加 继续');",
     " assert.equal(seen.length,1); assert.ok(seen[0].some(arg=>arg.includes('model_reasoning_effort')&&arg.includes('high')));",
     " assert.ok(events.some(e=>e.msg_id==='first'&&JSON.stringify(e).includes('Codex 已开始处理')));",
     " assert.ok(events.some(e=>e.msg_id==='plus'&&JSON.stringify(e).includes('没有可追加')));",
