@@ -4,7 +4,14 @@ $ErrorActionPreference = 'SilentlyContinue'
 $bridgeDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $trayScript = Join-Path $bridgeDir 'qq-bot-tray.ps1'
 $logFile = Join-Path $bridgeDir 'logs\bridge.log'
-$panelUrl = 'http://127.0.0.1:17890'
+$panelPort = 17890
+$configFile = Join-Path $bridgeDir '.env'
+if (Test-Path -LiteralPath $configFile) {
+  $entry = Get-Content -LiteralPath $configFile -Encoding UTF8 |
+      Where-Object { $_ -match '^\s*PANEL_PORT\s*=\s*(\d+)\s*$' } | Select-Object -Last 1
+  if ($entry -and $entry -match '=\s*(\d+)') { $panelPort = [int]$Matches[1] }
+}
+$panelUrl = "http://127.0.0.1:$panelPort"
 $panelTitleKey = 'QQ Bot Bridge'
 
 Add-Type -AssemblyName System.Windows.Forms | Out-Null
@@ -42,7 +49,7 @@ if (-not (Test-BridgeUp)) {
     [System.Windows.Forms.MessageBox]::Show("找不到托盘启动脚本：`n$trayScript", 'Codex QQ 桥接', 'OK', 'Error') | Out-Null
     exit 1
   }
-  Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', "`"$trayScript`"") -WindowStyle Hidden
+  Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-File', "`"$trayScript`"") -WindowStyle Hidden
   for ($i = 0; $i -lt 20; $i++) {
     Start-Sleep -Milliseconds 800
     if (Test-BridgeUp) { break }

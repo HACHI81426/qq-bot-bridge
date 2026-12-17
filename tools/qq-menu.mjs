@@ -29,24 +29,28 @@ function loadEnv(file) {
   return cfg;
 }
 
+if (process.env.QQ_MENU_ADMIN !== '1') {
+  console.error('Set QQ_MENU_ADMIN=1 locally to enable the menu administration tool.');
+  process.exit(1);
+}
 const env = loadEnv(path.join(BRIDGE_DIR, '.env'));
 const bots = JSON.parse(env.QQBOTS_JSON || '[]');
 
 async function tokenOf(bot) {
   const res = await fetch('https://bots.qq.com/app/getAppAccessToken', {
-    method: 'POST',
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(12000),
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ appId: bot.appId, clientSecret: bot.clientSecret }),
   });
   const data = await res.json();
-  if (!data.access_token) throw new Error('取 token 失败：' + JSON.stringify(data).slice(0, 200));
+  if (!data.access_token) throw new Error('QQ access token request failed');
   return data.access_token;
 }
 
 function makeApi(bot, token) {
   return async function api(method, p, body) {
     const res = await fetch(BASE + p, {
-      method,
+      method, redirect: 'error', signal: AbortSignal.timeout(12000),
       headers: { Authorization: `QQBot ${token}`, 'Content-Type': 'application/json; charset=utf-8' },
       body: body === undefined ? undefined : JSON.stringify(body),
     });

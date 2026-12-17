@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>QQ Bot Bridge v1.1.0</title>
+<title>QQ Bot Bridge v1.2.0-rc.1</title>
 <style>
 :root{
   --g1:#8ecdfc; --g2:#a89cf8; --g3:#e4b1f5; --g4:#ffa8cf; --g5:#8fe0da;
@@ -175,15 +175,10 @@ h1{font-size:15px;margin:0;font-weight:600;text-shadow:0 1px 2px rgba(255,255,25
 </head>
 <body>
 <header>
-<div class="row"><h1>QQ Bot Bridge v1.1.0</h1><div id="bots"></div></div>
+<div class="row"><h1>QQ Bot Bridge v1.2.0-rc.1</h1><div id="bots"></div></div>
   <div class="toolbar">
     <button class="mode-btn" id="mode" title="浅色/深色">◐</button>
-    <label class="switch" id="bcastWrap" title="群发开关：打开后，推送消息发给该机器人所有联系过的QQ用户">
-      <input type="checkbox" id="bcast">
-      <span class="slider"></span>
-    </label>
     <div class="dots" id="tints"></div>
-    <button class="ghost" id="icloud" title="打开 iCloud Codex 文件夹">iCloud 文件夹</button>
   </div>
 </header>
 <main id="layout">
@@ -230,25 +225,6 @@ $('#mode').onclick = () => {
   const mode = localStorage.getItem('qqp_mode') === 'dark' ? 'light' : 'dark';
   localStorage.setItem('qqp_mode', mode); applyTheme();
 };
-async function loadSettings(){
-  try {
-    const r = await fetch('/api/settings');
-    const s = await r.json();
-    const m = s.broadcastNotify || {};
-    if (typeof m[state.current] === 'boolean') $('#bcast').checked = m[state.current];
-    const cur = state.bots.find(b => b.id === state.current);
-    $('#bcastWrap').title = '群发开关（' + (cur ? cur.name : state.current) + '）：打开后，推送消息发给该机器人所有联系过的QQ用户';
-  } catch {}
-}
-$('#bcast').onchange = async function(){
-  try {
-    await fetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bot: state.current, broadcastNotify: this.checked }),
-    });
-  } catch {}
-};
 $('#tints').innerHTML = '';
 TINTS.forEach(t => {
   const d = document.createElement('span');
@@ -276,7 +252,6 @@ async function selectBot(id){
   document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.id === id));
   setFavicon(botAvatarUrl(id));
   await loadTopics();
-  loadSettings();
 }
 async function loadTopics(){
   if (!state.current) return;
@@ -382,7 +357,7 @@ function appendMsg(m){
   }
   const bub = document.createElement('div');
   bub.className = 'bubble';
-  bub.innerHTML = esc(m.text) + '<span class="t">' + m.ts + '</span>';
+  bub.innerHTML = esc(m.text) + '<span class="t">' + esc(m.ts) + '</span>';
   wrap.appendChild(av); wrap.appendChild(bub);
   $('#msgs').appendChild(wrap);
   const empty = $('#empty'); if (empty) empty.remove();
@@ -419,7 +394,7 @@ $('#send').onclick = async () => {
   if (!msg || !state.current) return;
   $('#input').value = '';
   $('#input').style.height = 'auto';
-  const resp = await fetch('/api/send', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ bot: state.current, message: msg, pushQQ: true }) });
+  const resp = await fetch('/api/send', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({ bot: state.current, message: msg, pushQQ: false }) });
   try { const j = await resp.json(); if (j.pushNote) toast(j.pushNote); } catch(err){}
 };
 $('#stopBtn').onclick = () => {
@@ -432,7 +407,6 @@ inputEl.addEventListener('input', autoResize);
 inputEl.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); $('#send').click(); }
 });
-$('#icloud').onclick = () => fetch('/api/open-icloud', { method:'POST' });
 applyTheme(); loadBots(); connectSSE();
 </script>
 </body>

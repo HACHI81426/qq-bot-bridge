@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
@@ -49,7 +49,10 @@ public static class QQBotTrayProgram
         try { SetCurrentProcessExplicitAppUserModelID("CodexQQBotBridge.Tray"); } catch { }
 
         bool createdNew = false;
-        using (Mutex m = new Mutex(true, "CodexQQBotBridgeTrayMutex", out createdNew))
+            string installationKey;
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+                installationKey = BitConverter.ToString(sha.ComputeHash(System.Text.Encoding.UTF8.GetBytes(AppDomain.CurrentDomain.BaseDirectory.ToUpperInvariant()))).Replace("-", "");
+            using (Mutex m = new Mutex(true, "CodexQQBotBridgeTray-" + installationKey, out createdNew))
         {
             if (!createdNew) return;
 
@@ -62,7 +65,18 @@ public static class QQBotTrayProgram
             string logFile = Path.Combine(logDir, "bridge.log");
             string iconPath = Path.Combine(dir, "bot.ico");
             string node = (args != null && args.Length > 0 && File.Exists(args[0])) ? args[0] : FindNode();
-            string panelUrl = "http://127.0.0.1:17890";
+                int panelPort = 17890;
+                string configFile = Path.Combine(dir, ".env");
+                if (File.Exists(configFile)) {
+                    foreach (string line in File.ReadLines(configFile, System.Text.Encoding.UTF8)) {
+                        string[] entry = line.Split(new[] {'='}, 2);
+                        if (entry.Length != 2 || entry[0].Trim() != "PANEL_PORT") continue;
+                        int candidate;
+                        if (Int32.TryParse(entry[1].Trim(), out candidate) && candidate > 0 && candidate <= 65535)
+                            panelPort = candidate;
+                    }
+                }
+                string panelUrl = "http://127.0.0.1:" + panelPort;
 
             Process bridgeProc = null;
             try
@@ -115,8 +129,6 @@ public static class QQBotTrayProgram
             {
                 if (File.Exists(logFile)) Process.Start("notepad.exe", "\"" + logFile + "\"");
             };
-            ToolStripMenuItem mSettings = new ToolStripMenuItem("设置…");
-            mSettings.Click += delegate(object s, EventArgs e) { ShowSettings(panelUrl); };
             ToolStripMenuItem mExit = new ToolStripMenuItem("退出");
             mExit.Click += delegate(object s, EventArgs e)
             {
@@ -129,7 +141,6 @@ public static class QQBotTrayProgram
             };
             menu.Items.Add(mPanel);
             menu.Items.Add(mLog);
-            menu.Items.Add(mSettings);
             menu.Items.Add(mExit);
             notify.ContextMenuStrip = menu;
             notify.DoubleClick += delegate(object s, EventArgs e) { OpenPanel(panelUrl); };
@@ -213,101 +224,4 @@ public static class QQBotTrayProgram
         return true;
     }
 
-    private static void ShowSettings(string panelUrl)
-    {
-        string current = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-            "iCloudDrive",
-            "Codex");
-        try
-        {
-            using (WebClient wc = new WebClient())
-            {
-                string json = wc.DownloadString(panelUrl + "/api/settings");
-                Match m = Regex.Match(json, "\"icloudDir\":\"(.*?)\"");
-                if (m.Success) current = m.Groups[1].Value.Replace("\\\\", "\\");
-            }
-        }
-        catch { }
-
-        Form form = new Form();
-        form.Text = "桥接设置";
-        form.FormBorderStyle = FormBorderStyle.FixedDialog;
-        form.StartPosition = FormStartPosition.CenterScreen;
-        form.MaximizeBox = false;
-        form.MinimizeBox = false;
-        form.ClientSize = new Size(480, 135);
-
-        Label lbl = new Label();
-        lbl.Text = "iCloud 文件夹路径：";
-        lbl.Location = new Point(15, 16);
-        lbl.AutoSize = true;
-
-        TextBox txt = new TextBox();
-        txt.Text = current;
-        txt.Location = new Point(15, 42);
-        txt.Width = 350;
-
-        Button btnBrowse = new Button();
-        btnBrowse.Text = "浏览…";
-        btnBrowse.Location = new Point(372, 41);
-        btnBrowse.Width = 75;
-        btnBrowse.Click += delegate(object s, EventArgs e)
-        {
-            using (FolderBrowserDialog dlg = new FolderBrowserDialog())
-            {
-                dlg.Description = "选择 iCloud 文件夹";
-                if (Directory.Exists(txt.Text)) dlg.SelectedPath = txt.Text;
-                if (dlg.ShowDialog() == DialogResult.OK) txt.Text = dlg.SelectedPath;
-            }
-        };
-
-        Button btnOk = new Button();
-        btnOk.Text = "保存";
-        btnOk.DialogResult = DialogResult.OK;
-        btnOk.Location = new Point(190, 88);
-        btnOk.Width = 95;
-
-        Button btnCancel = new Button();
-        btnCancel.Text = "取消";
-        btnCancel.DialogResult = DialogResult.Cancel;
-        btnCancel.Location = new Point(295, 88);
-        btnCancel.Width = 95;
-
-        form.Controls.Add(lbl);
-        form.Controls.Add(txt);
-        form.Controls.Add(btnBrowse);
-        form.Controls.Add(btnOk);
-        form.Controls.Add(btnCancel);
-        form.AcceptButton = btnOk;
-        form.CancelButton = btnCancel;
-
-        if (form.ShowDialog() == DialogResult.OK)
-        {
-            string path = txt.Text.Trim().TrimEnd('\\', '/');
-            if (path.Length == 0)
-            {
-                MessageBox.Show("路径不能为空。", "桥接设置", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
-            try
-            {
-                using (WebClient wc = new WebClient())
-                {
-                    wc.Headers[HttpRequestHeader.ContentType] = "application/json; charset=utf-8";
-                    string body = "{\"icloudDir\":\"" + path.Replace("\\", "\\\\") + "\"}";
-                    string resp = wc.UploadString(panelUrl + "/api/settings", "POST", body);
-                    if (resp.IndexOf("\"ok\":true") >= 0)
-                        MessageBox.Show("已保存 iCloud 文件夹路径：\r\n" + path, "桥接设置", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    else
-                        MessageBox.Show("保存失败：" + resp, "桥接设置", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                }
-            }
-            catch (Exception ex)
-            {
-                MessageBox.Show("保存失败：" + ex.Message, "桥接设置", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            }
-        }
-        form.Dispose();
-    }
 }

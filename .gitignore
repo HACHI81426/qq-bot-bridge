@@ -17,3 +17,9 @@ avatars/
 temp/
 work/
 *.zip
+public-workspaces/
+public-files/
+public-codex/
+offline-*/
+*.exe
+*.token

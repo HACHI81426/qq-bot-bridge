@@ -1,18 +1,20 @@
 import { spawn, execFile } from 'node:child_process';
-import { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync, appendFileSync, existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
 import { randomUUID, createHash } from 'node:crypto';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
+import { alias, authenticated, localRequest, managedDir, ownerDirectory, outboundFile, qqAssetUrl,
+  qqIdentity, qqOwner, secretOk, downloadBytes, codexEnvironment, codexPolicy } from './public-access.mjs';
+import { createDotLocal } from './dot-local.mjs';
+import { qqModelMenu } from './qq-models.mjs';
+import { deepseekBalance, tokenUsage, usageWarning } from './usage-tools.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE_DIR = __dirname;
 const USER_HOME = process.env.USERPROFILE || process.env.HOME || BRIDGE_DIR;
-const DEFAULT_CHAT_ROOT = path.join(USER_HOME, 'qq-bot-chat');
-const DEFAULT_ICLOUD_DIR = path.join(USER_HOME, 'iCloudDrive', 'Codex');
-const DEFAULT_CODEX_HOME = path.join(USER_HOME, '.codex');
 const LOG_FILE = path.join(BRIDGE_DIR, 'logs', 'bridge.log');
-const OUT_DIR = path.join(BRIDGE_DIR, '.out');
+let launchCodex = spawn;
 const ENV_FILE = path.join(BRIDGE_DIR, '.env');
 
 // ---------- config ----------
@@ -44,17 +46,25 @@ function setEnvValue(file, key, value) {
 }
 
 const env = loadEnv(ENV_FILE);
-const chatRoot = env.CHAT_LOG_ROOT || DEFAULT_CHAT_ROOT;
+const chatRoot = env.CHAT_LOG_ROOT || path.join(BRIDGE_DIR, 'chat-logs');
 
 let bots = [];
 try {
   const arr = JSON.parse(env.QQBOTS_JSON || '[]');
   bots = arr.filter(b => b && b.appId && b.clientSecret)
     .map(b => ({ id: b.accountId || b.appId, name: b.name || b.accountId || b.appId, appId: b.appId, clientSecret: b.clientSecret, projectDir: b.workDir || null, adminOpenid: b.adminOpenid || '' }));
-} catch (e) { console.log('QQBOTS_JSON parse error:', e.message); }
+} catch (e) { console.log('QQBOTS_JSON parse error'); }
 if (!bots.length && env.QQBOT_APP_ID && env.QQBOT_CLIENT_SECRET) {
   bots = [{ id: 'default', appId: env.QQBOT_APP_ID, clientSecret: env.QQBOT_CLIENT_SECRET }];
 }
+const botIds = new Set();
+const appIds = new Set();
+bots = bots.filter(b => {
+  if (!alias(b.id) || botIds.has(b.id) || appIds.has(b.appId)) return false;
+  botIds.add(b.id);
+  appIds.add(b.appId);
+  return true;
+});
 for (const b of bots) {
   b.accessToken = null;
   b.tokenExpiresAt = 0;
@@ -63,7 +73,7 @@ for (const b of bots) {
   b.heartbeatTimer = null;
   b.reconnectDelay = 3000;
   b.sessionId = null;
-  b.workDir = path.join(chatRoot, b.name);
+  b.workDir = path.join(chatRoot, b.id);
   b.transcriptFile = path.join(b.workDir, '聊天记录.txt');
 }
 
@@ -71,10 +81,8 @@ const cfg = {
   allowedOpenids: (env.ALLOWED_OPENIDS || '').split(',').map(s => s.trim()).filter(Boolean),
   codexOpenids: (env.CODEX_OPENIDS || '').split(',').map(s => s.trim()).filter(Boolean),
   codexCli: env.CODEX_CLI_PATH || 'codex',
-  codexHome: env.CODEX_HOME || (process.env.USERPROFILE ? path.join(process.env.USERPROFILE, '.codex') : ''),
   workDir: env.WORK_DIR || path.join(BRIDGE_DIR, 'workspace'),
   inboxDir: env.INBOX_DIR || path.join(BRIDGE_DIR, 'inbox'),
-  watchDir: env.WATCH_DIR || path.join(BRIDGE_DIR, 'watch'),
   codexTimeoutMs: Number(env.CODEX_TIMEOUT_MS || 300000),
   // 流式消息（/v2/users/{openid}/stream_messages）：2026-09-25 实测**被动回复（带真实 msg_id）可用**，
   // 不带 msg_id 的主动流式仍然一律 500 `50015001 系统繁忙`；群聊不支持流式参数。
@@ -85,7 +93,6 @@ const cfg = {
   pingStyle: (env.QQ_PING || 'typing').trim(),
   chatRoot,
   panelPort: Number(env.PANEL_PORT || 17890),
-  icloudDir: env.ICLOUD_DIR || DEFAULT_ICLOUD_DIR,
   selfTest: process.argv.includes('--self-test'),
   bots,
 };
@@ -108,10 +115,23 @@ function persistSettings() {
   } catch (e) { log('persist settings error:', e.message); }
 }
 
-for (const b of bots) if (!b.projectDir) b.projectDir = cfg.workDir;
+const panelEnabled = secretOk(env.PANEL_TOKEN);
+const qqEnabled = env.QQ_ENABLED === '1';
+const filesEnabled = env.QQ_ATTACHMENTS === '1';
+const codexRoot = managedDir(BRIDGE_DIR, 'public-codex');
+const ownersFile = path.join(managedDir(BRIDGE_DIR, 'data'), 'public-owners.json');
+const owners = existsSync(ownersFile) ? JSON.parse(readFileSync(ownersFile, 'utf8')) : {};
+for (const b of bots) {
+  const configured = qqOwner(b, cfg.allowedOpenids);
+  const fingerprint = createHash('sha256').update(configured).digest('hex');
+  b.owner = configured && (!Object.hasOwn(owners, b.id) || owners[b.id] === fingerprint) ? configured : '';
+  if (b.owner) owners[b.id] = fingerprint;
+  b.projectDir = managedDir(BRIDGE_DIR, 'public-workspaces', 'qq', b.id);
+}
+if (Object.keys(owners).length) writeFileSync(ownersFile, JSON.stringify(owners), { mode: 0o600 });
+const menuForQQ = qqModelMenu(JSON.parse(env.QQ_MODELS_JSON || '[]'));
 
 mkdirSync(path.dirname(LOG_FILE), { recursive: true });
-mkdirSync(OUT_DIR, { recursive: true });
 mkdirSync(cfg.workDir, { recursive: true });
 mkdirSync(cfg.inboxDir, { recursive: true });
 for (const b of bots) mkdirSync(b.workDir, { recursive: true });
@@ -143,7 +163,6 @@ function resolveCodexCli(configured) {
   return configured || 'codex';
 }
 let codexCliResolved = resolveCodexCli(cfg.codexCli);
-if (codexCliResolved !== cfg.codexCli) log('codex CLI 路径自动解析为:', codexCliResolved);
 
 // 每次任务前校验缓存路径是否还在：Codex 桌面端更新会换哈希目录并删掉旧目录，
 // 常驻桥接若一直用启动时缓存的路径，所有任务都会 spawn ENOENT（2026-09-11 踩坑）。
@@ -161,7 +180,7 @@ function currentCodexCli() {
 async function getAccessToken(bot, force = false) {
   if (!force && bot.accessToken && Date.now() < bot.tokenExpiresAt - 60000) return bot.accessToken;
   const res = await fetch('https://bots.qq.com/app/getAppAccessToken', {
-    method: 'POST',
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(12000),
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ appId: bot.appId, clientSecret: bot.clientSecret }),
   });
@@ -185,18 +204,14 @@ const API_BASE = 'https://api.bot.qq.com';
 async function apiRequest(bot, method, pathname, body) {
   const t = await getAccessToken(bot);
   const res = await fetch(API_BASE + pathname, {
-    method,
+    method, redirect: 'error', signal: AbortSignal.timeout(12000),
     headers: { Authorization: `QQBot ${t}`, 'Content-Type': 'application/json; charset=utf-8' },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const text = await res.text();
   let data = {};
   try { data = text ? JSON.parse(text) : {}; } catch {}
-  if (!res.ok) {
-    const code = data.err_code || data.code || res.status;
-    const trace = res.headers.get('x-tps-trace-id') || data.trace_id || '-';
-    log(`[${bot.id}] ${method} ${pathname} -> ${res.status} err_code=${code} msg=${String(data.message || text).slice(0, 120)} trace=${trace}`);
-  }
+  if (!res.ok) log('QQ API status:', res.status);
   return { ok: res.ok, status: res.status, data, text };
 }
 
@@ -306,24 +321,14 @@ function mediaBasePath(chan) {
 const MEDIA_MAX_BYTES = 64 * 1024 * 1024; // 一次性读进内存上传，超过就拒绝（官方单选文件硬限 200MB）
 
 async function uploadMedia(bot, chan, filePath) {
-  let st;
-  try {
-    st = statSync(filePath);
-    if (!st.isFile()) { log(`[${bot.id}] 上传跳过（不是文件）:`, filePath); return null; }
-  } catch (e) {
-    log(`[${bot.id}] 上传跳过（读不到文件）:`, filePath, e.message);
-    return null;
-  }
-  if (st.size > MEDIA_MAX_BYTES) {
-    log(`[${bot.id}] 上传跳过（超过本地 ${Math.round(MEDIA_MAX_BYTES / 1048576)}MB 上限）:`, filePath, st.size);
-    return null;
-  }
+  if (!filesEnabled || chan.kind !== 'c2c' || chan.sender !== bot.owner || chan.target !== bot.owner) return null;
+  let source;
+  try { source = outboundFile(ownerDirectory(BRIDGE_DIR, bot.id, bot.owner), filePath, MEDIA_MAX_BYTES); }
+  catch { return null; }
+  const { stat: st, buffer: buf } = source;
+  filePath = source.file;
   const cacheKey = [bot.id, chan.kind, chan.target, filePath, st.size, Math.floor(st.mtimeMs)].join('|');
-  const hit = mediaCache[cacheKey];
-  if (hit && (hit.ttl === 0 || (hit.expiresAt || 0) > Date.now())) return hit.file_info;
-
   const base = mediaBasePath(chan);
-  const buf = readFileSync(filePath);
   const fileName = path.basename(filePath);
   const fileType = mediaFileType(filePath);
   const prep = await apiRequest(bot, 'POST', `${base}/upload_prepare`, {
@@ -348,7 +353,8 @@ async function uploadMedia(bot, chan, filePath) {
     const slice = buf.subarray(offset, offset + blockSize);
     offset += slice.length;
     try {
-      const putRes = await fetch(part.presigned_url, {
+      const putRes = await fetch(qqAssetUrl(part.presigned_url, true), {
+        redirect: 'error', signal: AbortSignal.timeout(20000),
         method: 'PUT',
         headers: { 'Content-Type': 'application/octet-stream' },
         body: slice,
@@ -379,7 +385,7 @@ async function uploadMedia(bot, chan, filePath) {
   if (!merge.ok) return null;
   const fileInfo = merge.data.file_info;
   if (!fileInfo) {
-    log(`[${bot.id}] 上传合并返回缺少 file_info:`, JSON.stringify(merge.data).slice(0, 200));
+    log('QQ upload receipt missing');
     return null;
   }
   const ttl = Number(merge.data.ttl || 0);
@@ -456,22 +462,18 @@ function attachmentSource(att) {
 }
 
 async function downloadAttachment(bot, att) {
-  const { isVoice, useWav, url, name: safeName } = attachmentSource(att);
-  const destDir = path.join(cfg.inboxDir, bot.name, localDateStr());
-  mkdirSync(destDir, { recursive: true });
-  const filePath = path.join(destDir, `${Date.now()}-${safeName}`);
-  const token = await getAccessToken(bot);
-  let res = await fetch(url, { headers: { Authorization: `QQBot ${token}` } });
-  if (!res.ok) throw new Error('下载附件失败 HTTP ' + res.status);
-  writeFileSync(filePath, Buffer.from(await res.arrayBuffer()));
-  log(`[${bot.id}] saved attachment:`, filePath, '| size:', att.size || '?');
-  return { path: filePath, name: safeName, isVoice, wav: !!useWav };
+  const { isVoice, useWav, url, name } = attachmentSource(att);
+  const ownerRoot = ownerDirectory(BRIDGE_DIR, bot.id, bot.owner);
+  const bytes = await downloadBytes(url, Math.min(MEDIA_MAX_BYTES, 20_000_000));
+  const filePath = path.join(ownerRoot, randomUUID() + '-' + name);
+  writeFileSync(filePath, bytes, { flag: 'wx', mode: 0o600 });
+  return { path: filePath, name, isVoice, wav: !!useWav };
 }
 
 // ---------- Codex ----------
 const sessions = new Map(); // `${userKey}:${topicId}` -> thread_id
+const queuedQQ = new Map();
 const running = new Map();  // openid -> boolean
-const onboardingSent = new Set(); // openid -> 已发送安全模式引导
 const activeProcs = new Map(); // openid -> child（当前运行的 Codex 进程）
 const cancelled = new Set();   // openid -> 已请求停止
 const STOP_RE = /^(停止|停|stop|cancel|取消|中断|终止)$/i;
@@ -523,7 +525,9 @@ function isAskReply(bot, text) {
 function persistTopics() {
   try {
     mkdirSync(path.dirname(TOPICS_FILE), { recursive: true });
-    writeFileSync(TOPICS_FILE, JSON.stringify(topicsState));
+    const temporary = TOPICS_FILE + '.tmp';
+    writeFileSync(temporary, JSON.stringify(topicsState), { mode: 0o600 });
+    renameSync(temporary, TOPICS_FILE);
   } catch (e) { log('persist topics error:', e.message); }
 }
 function restorePersistedThreads() {
@@ -565,7 +569,7 @@ function topicFile(bot, topicId) { return path.join(bot.workDir, 'topics', topic
 function ensureTopic(bot) {
   const st = botTopics(bot);
   if (!st.current || !st.topics[st.current]) {
-    const id = 't' + Date.now().toString(36);
+    const id = 't' + randomUUID();
     st.topics[id] = { name: '默认', threadId: null, threadIds: {}, createdAt: Date.now(), lastActiveAt: Date.now(), archived: false };
     st.current = id;
     try {
@@ -722,7 +726,7 @@ function inboxSwitchNote(bot, topicId) {
 function archiveInboxBatch(bot, topicId, items, tag) {
   try {
     const tp = botTopics(bot).topics[topicId] || {};
-    const dir = path.join(cfg.inboxDir, bot.name, tag || '已处理');
+    const dir = path.join(cfg.inboxDir, bot.id, tag || '已处理');
     mkdirSync(dir, { recursive: true });
     const stamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14);
     const safe = String(tp.name || topicId).replace(/[\\/:*?"<>|]/g, '_').slice(0, 24);
@@ -756,10 +760,11 @@ function archiveInboxBatch(bot, topicId, items, tag) {
 // 把所有碎片按顺序拼成一个 prompt 交给模型
 // 2026-10-16 用户口径：直连只送正文——不带包装句、不带编号与时间戳，免得这些框架话术
 // 留在会话历史里污染后续上下文；附件仍带路径（不带模型就打不开文件）。
-function buildInboxPrompt(items) {
+function buildInboxPrompt(items, bot) {
   return items.map((it) => {
     const text = String(it.text || '').trim() || '（无文字）';
-    const files = it.files && it.files.length ? `附件：${it.files.join('；')}` : '';
+    const paths = safeOwnerPaths(bot, it.files);
+    const files = paths.length ? '附件：' + paths.join('；') : '';
     return [text, files].filter(Boolean).join('\n');
   }).join('\n\n');
 }
@@ -801,20 +806,6 @@ async function addInboxItem(bot, topicId, text, files, chan, msgId, msgSeq, noti
   return item;
 }
 
-function parseThreadId(jsonl) {
-  for (const line of jsonl.split('\n')) {
-    if (!line.trim()) continue;
-    try {
-      const ev = JSON.parse(line);
-      if (ev.thread_id) return ev.thread_id;
-    } catch {}
-  }
-  return null;
-}
-
-// 分片发送：markdown 模式下按 1500 字切分。
-// 关键点：如果切点落在 ``` 代码块内部，本片末尾补一个 ``` 收口、下一片开头补 ``` 重新打开，
-// 否则 QQ 端 markdown 渲染会把后半段全吞进代码块（渲染层面出错比截断更难排查）。
 function chunkText(text, max = 1500) {
   const chunks = [];
   let rest = String(text == null ? '' : text);
@@ -843,104 +834,75 @@ function chunkText(text, max = 1500) {
 
 // 杀 Codex 进程树（Windows 上 child.kill() 只杀主进程，会留下孤儿进程继续占用线程写锁）
 function killTree(child) {
-  try { child.kill(); } catch {}
-  if (child && child.pid) {
-    try {
-      spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-    } catch {}
-  }
+  if (child?.exitCode === null) child.kill('SIGKILL');
 }
 
 function isResumeRecoveryError(err) {
-  const text = [err && err.message, err && err.stderr].filter(Boolean).join('\n');
-  return /thread\/resume failed|no rollout found for thread id|failed to resume/i.test(text);
+  return err?.resumeMissing === true;
 }
 
-function runCodexAttempt(prompt, openid, workDir, resumeId, outFile) {
+function runCodexAttempt(prompt, key, workDir, resumeId, options = {}) {
+  const { signal, onProgress, route, home = codexRoot } = options;
+  if (env.CODEX_ENABLED !== '1') return Promise.reject(Error('Codex disabled'));
   return new Promise((resolve, reject) => {
-    let args = ['exec', '--json', '--skip-git-repo-check', '-C', workDir, '--dangerously-bypass-approvals-and-sandbox', '-o', outFile];
+    if (signal?.aborted) return reject(Error('Cancelled'));
+    const args = [...codexPolicy, 'exec', '--json', '--skip-git-repo-check'];
+    if (route) args.push('--model', route.model, '-c', 'model_reasoning_effort="' + route.effort + '"');
     if (resumeId) args.push('resume', resumeId);
-    args.push(prompt);
-
-    const child = spawn(currentCodexCli(), args, {
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: {
-        ...process.env,
-        HOME: USER_HOME,
-        USERPROFILE: USER_HOME,
-        CODEX_HOME: cfg.codexHome || DEFAULT_CODEX_HOME,
-      },
+    args.push('-');
+    const child = launchCodex(currentCodexCli(), args, {
+      windowsHide: true, cwd: workDir, stdio: ['pipe', 'pipe', 'pipe'], env: codexEnvironment(home)
     });
-    activeProcs.set(openid, child);
-
-    let jsonBuf = '';
-    let stderrBuf = '';
-    let settled = false;
-    const finish = (fn, val) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      activeProcs.delete(openid);
-      fn(val);
-    };
-    const timer = cfg.codexTimeoutMs > 0 ? setTimeout(() => {
-      killTree(child);
-      finish(reject, new Error('Codex 处理超时'));
-    }, cfg.codexTimeoutMs) : null;
-    const codexError = (code, signal, errText) => {
-      const err = new Error(errText || (
-        signal ? `Codex 被信号 ${signal} 终止` : `Codex 退出码 ${code}`
-      ));
-      err.exitCode = code;
-      err.signal = signal;
-      err.stderr = errText;
-      err.resumeId = resumeId || null;
-      return err;
-    };
-
-    child.stdout.on('data', d => { jsonBuf += d.toString(); });
-    child.stderr.on('data', d => {
-      if (stderrBuf.length < 4000) stderrBuf += d.toString('utf8');
-    });
-    child.on('error', err => finish(reject, err));
-    child.on('close', (code, signal) => {
-      try {
-        const errText = stderrBuf.trim();
-        if (code !== 0) {
-          return finish(reject, codexError(code, signal, errText));
+    activeProcs.set(key, child);
+    const timeout = Number.isInteger(cfg.codexTimeoutMs) && cfg.codexTimeoutMs >= 1000 && cfg.codexTimeoutMs <= 900000
+      ? cfg.codexTimeoutMs : 300000;
+    let out = '', thread = null, remainder = '', errors = '', size = 0, stopped = false, completed = false, usage = null;
+    const stop = () => { stopped = true; killTree(child); };
+    const timer = setTimeout(stop, timeout);
+    signal?.addEventListener('abort', stop, { once: true });
+    child.stdin.on('error', stop);
+    child.on('error', () => { stopped = true; });
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', data => {
+      size += data.length;
+      if (size > 2_000_000) return stop();
+      remainder += data;
+      const lines = remainder.split(/\r?\n/);
+      remainder = lines.pop();
+      for (const line of lines) {
+        let event;
+        try { event = JSON.parse(line); } catch { continue; }
+        if (event.type === 'thread.started' && /^[a-f0-9-]{36}$/i.test(event.thread_id)) thread = event.thread_id;
+        if (event.type === 'turn.started') onProgress?.();
+        if (event.type === 'turn.completed') { completed = true; usage = tokenUsage(event.usage); }
+        if (event.type === 'item.completed' && event.item?.type === 'agent_message' && typeof event.item.text === 'string') {
+          out = event.item.text.slice(0, 12000);
         }
-        const thread = parseThreadId(jsonBuf);
-        const out = existsSync(outFile) ? readFileSync(outFile, 'utf8').trim() : '';
-        finish(resolve, { out: out || '（无输出）', thread });
-      } catch (e) {
-        finish(reject, e);
       }
     });
-    // 进程已退出但 close 迟迟不来（子进程继承 stdout 管道）时的兜底，防止任务状态永久卡住
-    child.on('exit', (code, signal) => {
-      setTimeout(() => {
-        if (settled) return;
-        const errText = stderrBuf.trim();
-        if (code !== 0) {
-          return finish(reject, codexError(code, signal, errText));
-        }
-        let out = '';
-        try { out = existsSync(outFile) ? readFileSync(outFile, 'utf8').trim() : ''; } catch {}
-        finish(resolve, { out: out || '（无输出）', thread: parseThreadId(jsonBuf) });
-      }, 5000);
+    child.stderr.on('data', data => { if (errors.length < 4000) errors += data.toString().slice(0, 4000); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', stop);
+      if (activeProcs.get(key) === child) activeProcs.delete(key);
+      if (stopped || code !== 0 || !completed || !thread || (resumeId && thread !== resumeId)) {
+        const error = Error('Codex 任务失败、取消或超时');
+        error.resumeMissing = !stopped && /no rollout found for thread id|thread\/resume failed/i.test(errors);
+        return reject(error);
+      }
+      resolve({ out: out || '（无输出）', thread, usage });
     });
+    child.stdin.end(prompt);
   });
 }
 
-async function runCodex(prompt, openid, workDir = cfg.workDir, threadKey = openid, threadMeta = null) {
-  const outFile = suffix => path.join(OUT_DIR, `${Date.now()}-${randomUUID().slice(0, 8)}${suffix}.txt`);
+async function runCodex(prompt, openid, workDir, threadKey, threadMeta, options) {
   const prev = sessions.get(threadKey);
   let result = null;
 
-  if (prev) {
+  if (prev && /^[a-f0-9-]{36}$/i.test(prev)) {
     try {
-      result = await runCodexAttempt(prompt, openid, workDir, prev, outFile('-resume'));
+      result = await runCodexAttempt(prompt, openid, workDir, prev, options);
     } catch (err) {
       if (!isResumeRecoveryError(err)) throw err;
       log(`[${openid}] resume failed for ${threadKey}, starting a new thread:`, err.message);
@@ -949,10 +911,15 @@ async function runCodex(prompt, openid, workDir = cfg.workDir, threadKey = openi
     }
   }
 
-  if (!result) result = await runCodexAttempt(prompt, openid, workDir, null, outFile('-new'));
+  if (!result) result = await runCodexAttempt(prompt, openid, workDir, null, options);
   if (result.thread) {
     sessions.set(threadKey, result.thread);
     recordTopicThread(threadMeta, result.thread);
+    const topic = topicsState[threadMeta.botId]?.topics[threadMeta.topicId];
+    if (topic && result.usage) {
+      topic.latestUsage = result.usage;
+      persistTopics();
+    }
   }
   return result.out;
 }
@@ -970,84 +937,8 @@ function persistRecentFiles() {
   } catch (e) { log('persist recent files error:', e.message); }
 }
 
-// ---------- workbuddy inbox watcher ----------
-const WATCH_SEEN_FILE = path.join(BRIDGE_DIR, 'data', 'watched-files.json');
-let notifyOpenid = cfg.allowedOpenids[0] || '';
-let lastContact = null; // { bot, openid }
-const LAST_CONTACT_FILE = path.join(BRIDGE_DIR, 'data', 'last-contact.json');
-const botLastContact = new Map((() => {
-  try {
-    const o = JSON.parse(readFileSync(LAST_CONTACT_FILE, 'utf8'));
-    return Object.entries(o);
-  } catch { return []; }
-})());
-function persistLastContact() {
-  try {
-    mkdirSync(path.dirname(LAST_CONTACT_FILE), { recursive: true });
-    writeFileSync(LAST_CONTACT_FILE, JSON.stringify(Object.fromEntries(botLastContact)));
-  } catch (e) { log('persist last contact error:', e.message); }
-}
-const CONTACTS_FILE = path.join(BRIDGE_DIR, 'data', 'contacts.json');
-const botContacts = new Map((() => {
-  try {
-    const o = JSON.parse(readFileSync(CONTACTS_FILE, 'utf8'));
-    return Object.entries(o);
-  } catch { return []; }
-})());
-function persistContacts() {
-  try {
-    mkdirSync(path.dirname(CONTACTS_FILE), { recursive: true });
-    writeFileSync(CONTACTS_FILE, JSON.stringify(Object.fromEntries(botContacts)));
-  } catch (e) { log('persist contacts error:', e.message); }
-}
-const watchSeen = (() => {
-  try { return JSON.parse(readFileSync(WATCH_SEEN_FILE, 'utf8')); } catch { return {}; }
-})();
-function persistWatchSeen() {
-  try {
-    mkdirSync(path.dirname(WATCH_SEEN_FILE), { recursive: true });
-    writeFileSync(WATCH_SEEN_FILE, JSON.stringify(watchSeen));
-  } catch (e) { log('persist watch seen error:', e.message); }
-}
-
-async function scanWatchDir() {
-  let entries;
-  try { entries = readdirSync(cfg.watchDir, { withFileTypes: true }).filter(e => e.isFile()); }
-  catch { return; }
-  for (const f of entries) {
-    const full = path.join(cfg.watchDir, f.name);
-    try {
-      const st = statSync(full);
-      const prev = watchSeen[f.name];
-      if (!prev || prev.size !== st.size || prev.mtimeMs !== st.mtimeMs) {
-        const isNew = !prev;
-        watchSeen[f.name] = { size: st.size, mtimeMs: st.mtimeMs };
-        persistWatchSeen();
-        if (isNew) {
-          log('workbuddy file:', full);
-          const key = notifyOpenid || 'workbuddy';
-          recentFiles[key] = [...(recentFiles[key] || []).slice(-8), full];
-          persistRecentFiles();
-          if (lastContact) {
-            await sendC2CText(lastContact.bot, lastContact.openid, `收到来自 workbuddy 的新文件：${f.name}（${st.size} 字节）`, null, 1)
-              .catch(e => log('watch notify error:', e.message));
-          }
-        }
-      }
-    } catch {}
-  }
-}
-
-function startWatchDir() {
-  try { mkdirSync(cfg.watchDir, { recursive: true }); } catch {}
-  log('watching workbuddy dir:', cfg.watchDir);
-  scanWatchDir().catch(() => {});
-  setInterval(() => scanWatchDir().catch(e => log('watch scan error:', e.message)), 10000);
-}
-
-// ---------- Panel（本地聊天面板） ----------
-const chatLogs = new Map();   // bot.id -> [{ts, role, text}]
-const sseClients = new Set(); // SSE 响应对象
+const chatLogs = new Map();
+const sseClients = new Set();
 const MAX_LOG = 500;
 
 function fmtLogTime(iso) {
@@ -1058,140 +949,6 @@ function fmtLogTime(iso) {
 }
 
 // 从桥接日志回填历史消息（旧版本只记了用户消息，回复内容当时未落盘，无法恢复）
-function backfillHistoryFromLog(bot) {
-  try {
-    const lines = readFileSync(LOG_FILE, 'utf8').split(/\r?\n/);
-    const re = /^\[([^\]]+)\] (?:\[([a-z0-9_]+)\] )?msg from ([0-9A-F]+)(?: \(([a-z0-9]+)\))?\s*: (.*)$/;
-    const hits = [];
-    for (const line of lines) {
-      const m = line.match(re);
-      if (!m) continue;
-      const botId = m[2] || 'main'; // 早期日志无机器人标识，归属当时唯一的 main
-      if (botId !== bot.id) continue;
-      let text = m[5].replace(/\s*\|\s*attachments: \d+$/, '').trim();
-      if (m[4] === 'group') text = `[群] ${text}`;
-      if (!text) text = '[附件]';
-      hits.push(`[${fmtLogTime(m[1])}] 用户: ${text}`);
-    }
-    if (!hits.length) return;
-    let existing = [];
-    try { existing = readFileSync(topicFile(bot, ensureTopic(bot)), 'utf8').split(/\r?\n/).filter(Boolean); } catch {}
-    const seen = new Set(existing);
-    const toAdd = hits.filter(h => !seen.has(h));
-    if (toAdd.length) {
-      const out = existing.concat(toAdd).sort();
-      writeFileSync(topicFile(bot, ensureTopic(bot)), out.join('\n') + '\n');
-      log(`[${bot.id}] backfilled ${toAdd.length} historical messages`);
-    }
-  } catch (e) { log('backfill error:', e.message); }
-}
-
-// 从旧的桥接会话文件回补大模型回复（旧日志没存回复内容，但 Codex 会话文件里有）
-function walkBridgeSessions(codexHome) {
-  const out = [];
-  const root = path.join(codexHome, 'sessions');
-  const walk = dir => {
-    let ents;
-    try { ents = readdirSync(dir, { withFileTypes: true }); } catch { return; }
-    for (const e of ents) {
-      const full = path.join(dir, e.name);
-      if (e.isDirectory()) walk(full);
-      else if (e.isFile() && e.name.startsWith('rollout-') && e.name.endsWith('.jsonl')) out.push(full);
-    }
-  };
-  walk(root);
-  return out;
-}
-
-function isBridgeSession(file) {
-  try {
-    const first = readFileSync(file, 'utf8').split('\n', 1)[0];
-    const meta = JSON.parse(first).payload || {};
-    if (meta.source !== 'exec' || !meta.cwd) return false;
-    const norm = s => String(s).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-    const cwd = norm(meta.cwd);
-    const wd = norm(cfg.workDir);
-    const cr = norm(chatRoot);
-    const dirs = [wd, ...bots.map(x => x.projectDir).filter(Boolean).map(norm)];
-    return dirs.includes(cwd) || (!!cr && (cwd === cr || cwd.startsWith(cr + '/')));
-  } catch { return false; }
-}
-
-function extractTurns(file) {
-  const turns = [];
-  let cur = null;
-  for (const line of readFileSync(file, 'utf8').split('\n')) {
-    try {
-      const ev = JSON.parse(line);
-      const p = ev.payload;
-      if (ev.type === 'response_item' && p && p.type === 'message' && (p.role === 'user' || p.role === 'assistant') && Array.isArray(p.content)) {
-        const text = p.content.map(c => c.text || '').join(' ').trim();
-        if (!text) continue;
-        if (p.role === 'user') {
-          if (cur) turns.push(cur);
-          cur = { user: { text, ts: ev.timestamp || '' }, reply: '', replyTs: '' };
-        } else if (p.role === 'assistant' && cur) {
-          cur.reply = (cur.reply ? cur.reply + '\n' : '') + text;
-          cur.replyTs = ev.timestamp || cur.replyTs;
-        }
-      }
-    } catch {}
-  }
-  if (cur) turns.push(cur);
-  return turns.filter(t => t.reply);
-}
-
-function parseLogMessages(botId) {
-  const out = [];
-  const re = /^\[([^\]]+)\] (?:\[([a-z0-9_]+)\] )?msg from ([0-9A-F]+)(?: \(([a-z0-9]+)\))?\s*: (.*)$/;
-  for (const line of readFileSync(LOG_FILE, 'utf8').split(/\r?\n/)) {
-    const m = line.match(re);
-    if (!m) continue;
-    const id = m[2] || 'main';
-    if (id !== botId) continue;
-    let text = m[5].replace(/\s*\|\s*attachments: \d+$/, '').trim();
-    if (!text) text = '[附件]';
-    out.push({ ts: m[1], text });
-  }
-  return out;
-}
-
-function backfillRepliesFromSessions(bot) {
-  try {
-    const logMsgs = parseLogMessages(bot.id);
-    if (!logMsgs.length) return;
-    let existing = [];
-    try { existing = readFileSync(topicFile(bot, ensureTopic(bot)), 'utf8').split(/\r?\n/).filter(Boolean); } catch {}
-    const seen = new Set(existing);
-    const toAdd = [];
-    for (const f of walkBridgeSessions(cfg.codexHome)) {
-      if (!isBridgeSession(f)) continue;
-      for (const turn of extractTurns(f)) {
-        const q = turn.user.text.split(/\r?\n/)[0]
-          .split('（用户此前')[0]
-          .split('（说明：')[0]
-          .trim();
-        if (!q) continue;
-        const hit = logMsgs.find(lm => {
-          const a = q.slice(0, 120);
-          const b = lm.text.slice(0, 120);
-          return (a === b || a.startsWith(b) || b.startsWith(a))
-            && Math.abs(Date.parse(turn.user.ts) - Date.parse(lm.ts)) < 10 * 60 * 1000;
-        });
-        if (!hit) continue;
-        const ts = fmtLogTime(turn.replyTs || turn.user.ts);
-        const line = `[${ts}] Codex: ${turn.reply.replace(/\s+/g, ' ').trim().slice(0, 2000)}`;
-        if (!seen.has(line) && !toAdd.includes(line)) toAdd.push(line);
-      }
-    }
-    if (toAdd.length) {
-      const out = existing.concat(toAdd).sort();
-      writeFileSync(topicFile(bot, ensureTopic(bot)), out.join('\n') + '\n');
-      log(`[${bot.id}] backfilled ${toAdd.length} LLM replies from sessions`);
-    }
-  } catch (e) { log('reply backfill error:', e.message); }
-}
-
 function loadTranscriptHistory(bot, topicId) {
   const key = bot.id + ':' + topicId;
   try {
@@ -1228,7 +985,7 @@ function broadcast(payload) {
 
 function botStatus(bot) {
   if (!bot.online) return '离线';
-  return running.get(`qq:${bot.id}`) ? '处理中' : '在线';
+  return running.get(ownerKey(bot)) ? '处理中' : '在线';
 }
 
 // ---------- 机器人头像（电脑端面板显示用） ----------
@@ -1238,11 +995,14 @@ const AVATAR_DIR = path.join(BRIDGE_DIR, 'avatars');
 const AVATAR_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.gif'];
 const AVATAR_MIME = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' };
 function avatarFile(bot) {
-  for (const base of [bot.id, bot.name]) {
+  for (const base of [bot.id]) {
     if (!base) continue;
     for (const ext of AVATAR_EXTS) {
       const f = path.join(AVATAR_DIR, base + ext);
-      if (existsSync(f)) return f;
+      try {
+        outboundFile(AVATAR_DIR, f, 1024 * 1024);
+        return f;
+      } catch {}
     }
   }
   return null;
@@ -1250,17 +1010,6 @@ function avatarFile(bot) {
 
 function broadcastStatus(bot) {
   broadcast({ type: 'status', bot: bot.id, name: bot.name, status: botStatus(bot) });
-}
-
-function buildPrompt(bot, content) {
-  const known = recentFiles[`qq:${bot.id}`] || [];
-  let prompt = content;
-  if (known.length) {
-    prompt += `\n\n（用户此前通过 QQ 发来的文件已归档在收件箱：\n${known.join('\n')}\n若用户要求分析/处理其中某个文件，请读取对应文件；否则无需理会）`;
-  }
-  prompt += '\n\n（要把本地文件发给用户时：单独一行写 <qqfile>文件的绝对路径</qqfile>，桥接会上传并作为 QQ 文件/图片发出，'
-    + '标签行不会出现在正文里。图片请用 png/jpg，其它格式会作为文件卡片发送。）';
-  return prompt;
 }
 
 async function respondCommand(bot, topicId, text, chan, msgId, msgSeq, notifyQQ, extraOpts = null) {
@@ -1328,13 +1077,13 @@ function mdOpts(bot) {
 // 每个机器人可在自己的项目目录放 commands.json 定义快捷指令（消息原文 -> 要执行的命令）
 function botCommands(bot) {
   try {
-    const f = path.join(bot.workDir, 'commands.json');
-    if (existsSync(f)) {
-      const data = JSON.parse(readFileSync(f, 'utf8'));
-      if (data && typeof data === 'object' && !Array.isArray(data)) return data;
+    const data = JSON.parse(readFileSync(path.join(bot.workDir, 'commands.json'), 'utf8'));
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      return Object.fromEntries(Object.entries(data).filter(([key, spec]) =>
+        !['__proto__', 'constructor', 'prototype', '*'].includes(key) && typeof spec?.reply === 'string'));
     }
   } catch {}
-  return {};
+  return Object.create(null);
 }
 
 // 快捷指令匹配：先精确匹配，再大小写不敏感兜底（如 "ETF" 也认 "etf"/"Etf"）。
@@ -1342,7 +1091,7 @@ function botCommands(bot) {
 function findBotCommand(bot, text) {
   const map = botCommands(bot);
   const t = String(text || '');
-  if (map[t]) return map[t];
+  if (Object.hasOwn(map, t)) return map[t];
   const low = t.toLowerCase();
   for (const k of Object.keys(map)) {
     if (String(k).toLowerCase() === low) return map[k];
@@ -1407,61 +1156,26 @@ function botCmdEnv(bot, chan, msgId) {
   };
 }
 
-function runBotCommand(spec, extraEnv) {
-  return new Promise((resolve, reject) => {
-    if (!spec || !Array.isArray(spec.cmd) || !spec.cmd.length) {
-      return reject(new Error('commands.json 配置无效'));
-    }
-    // 用 spawn + stdio[0]='ignore'（与 runCodex 同款），不要用 execFile：
-    // execFile 会给子进程一个"开着且从不关闭"的 stdin 管道，非 TTY 环境下
-    // codex exec 这类"stdin 不是 TTY 就当成管道输入来读"的程序会一直等 EOF，
-    // 表现为脚本静默卡住、直到被 timeoutMs 杀掉（下游脚本踩坑）
-    // 「更新新闻」的 python 脚本里再起 codex exec，整个指令卡到 180s 超时）。
-    const child = spawn(spec.cmd[0], spec.cmd.slice(1), {
-      cwd: spec.cwd || undefined,
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
-    });
-    const limit = Number(spec.timeoutMs || 60000);
-    const maxBuffer = 8 * 1024 * 1024;
-    let stdout = '';
-    let stderr = '';
-    let timedOut = false;
-    let settled = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try { child.kill(); } catch {}
-    }, limit);
-    const done = (fn, val) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      fn(val);
-    };
-    const keep = buf => {
-      if (buf.length > maxBuffer) { try { child.kill(); } catch {} }
-      return buf;
-    };
-    child.stdout.on('data', d => { stdout = keep(stdout + d.toString('utf8')); });
-    child.stderr.on('data', d => { stderr = keep(stderr + d.toString('utf8')); });
-    child.on('error', err => done(reject, err));
-    child.on('close', code => {
-      if (timedOut) {
-        return done(reject, new Error(
-          `命令超过 ${Math.round(limit / 1000)} 秒未结束，已中止`));
-      }
-      if (code !== 0) {
-        return done(reject, new Error(
-          String(stderr || '').trim() || `命令退出码 ${code}`));
-      }
-      done(resolve, String(stdout || '').trim().replace(/\r\n/g, '\n'));
-    });
-  });
+async function runBotCommand(spec) {
+  if (typeof spec?.reply !== 'string') throw Error('Public command requires static reply text');
+  return spec.reply.slice(0, 8000);
 }
 
 async function processBotText(bot, prompt, displayText, { chan = null, msgId = null, msgSeq = 1, notifyQQ = false, userKey = `qq:${bot.id}`, inboxFiles = [] } = {}) {
   const topicId = ensureTopic(bot);
+  const incoming = String(displayText || '').trim();
+  if (running.get(userKey) && !STOP_RE.test(incoming)) {
+    const queue = queuedQQ.get(userKey) || [];
+    if (notifyQQ && chan?.sender === bot.owner && /^追加(?:指令)?\s+\S/.test(incoming) && queue.length < 3) {
+      const text = incoming.replace(/^追加(?:指令)?\s+/, '');
+      queue.push({ bot, text, topicId, chan, msgId, msgSeq: msgSeq + 1, userKey });
+      queuedQQ.set(userKey, queue);
+      await chan.send('已排队，本轮结束后续接。', msgId, msgSeq).catch(() => {});
+    } else if (notifyQQ && chan) {
+      await chan.send('当前话题忙。发送「追加 内容」可排队，最多三条。', msgId, msgSeq).catch(() => {});
+    }
+    return { ok: false, reason: 'busy' };
+  }
   // [语音] 前缀只用于聊天记录/面板展示，命令匹配时剥掉，保证"用语音说新话题"也能命中
   const t = String(displayText || '').replace(/^\[语音\]\s*/, '').trim();
   pushChat(bot, topicId, { role: 'user', text: displayText });
@@ -1475,8 +1189,37 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
   const archiveRe = /^归档话题(?:\s+(\S+))?$/;
   const renameRe = /^重命名(?:话题)?(?:\s+(\S+))?$/;
   const st = botTopics(bot);
+  if (chan?.sender === bot.owner || !chan) {
+    const selection = menuForQQ.pick(userKey, topicId, t);
+    if (selection) {
+      if (selection.route) {
+        const id = newTopic(bot, '新话题');
+        st.topics[id].modelRoute = selection.route;
+        persistTopics();
+        broadcastTopics(bot);
+      }
+      await respondCommand(bot, topicId, selection.text, chan, msgId, msgSeq, notifyQQ);
+      return { ok: true, modelSelection: true, reply: selection.text };
+    }
+  }
   // 非管理员好友：仅放行快捷指令（股票功能）+ 帮助，禁止触发大模型对话
   const codexAllowed = !cfg.codexOpenids.length || !chan || cfg.codexOpenids.includes(chan.sender || '');
+  if (/^(用量|查用量|余额|查余额)$/.test(t)) {
+    let reply;
+    if (/余额/.test(t)) {
+      const balance = await deepseekBalance(env.QQ_BALANCE === '1' ? env.DEEPSEEK_API_KEY : '');
+      reply = balance.status === 'available'
+        ? balance.balances.map(item => item.currency + ' 实际余额 ' + item.total).join('\n')
+        : 'DeepSeek 余额未配置或暂不可用。';
+    } else {
+      const usage = st.topics[topicId]?.latestUsage;
+      reply = usage?.kind === 'observed_tokens'
+        ? '最近一轮实际 token · 输入 ' + usage.input + ' · 缓存输入 ' + (usage.cachedInput ?? '未知') + ' · 输出 ' + usage.output
+        : '当前话题暂无已观测的 token 数据。';
+    }
+    await respondCommand(bot, topicId, reply, chan, msgId, msgSeq, notifyQQ);
+    return { ok: true, reply };
+  }
   const gateCmd = findBotCommand(bot, t);
   // 仅管理员可用的快捷指令（adminOnly）：非管理员单独回一句，不进下面的通用提示
   if (!codexAllowed && isAdminOnlyCmd(gateCmd)) {
@@ -1688,11 +1431,11 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
   }
 
   if (STOP_RE.test(t)) {
+    queuedQQ.delete(userKey);
     const proc = activeProcs.get(userKey);
     if (running.get(userKey)) {
       if (proc) killTree(proc);
       cancelled.add(userKey);
-      running.delete(userKey);
       if (notifyQQ && chan) await chan.send('已停止当前任务。', msgId, msgSeq + 1).catch(() => {});
       return { ok: false, reason: 'cancelled' };
     }
@@ -1744,14 +1487,14 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
   }
   running.set(userKey, true);
   // 「直连」：把收件箱按顺序打包成 prompt，走下面正常的 Codex 通道（含回执、文件、留档）
-  if (inboxFlush) prompt = buildInboxPrompt(inboxFlush);
+  if (inboxFlush) prompt = buildInboxPrompt(inboxFlush, bot);
   broadcastStatus(bot);
   let nextSeq = msgSeq + 1;
   let progressTimer = null;
   // 单聊一条用户消息最多被动回复 4 次、群聊 5 次，超出的会被 QQ 直接拒发（40034128）。
   // 过去的"处理中…"文本提示会占用这些额度，长任务的最终回复正是被它挤掉的，
   // 所以这里统一记账：usedSeq 记本次任务已经用掉几次回复，剩下的额度留给正文。
-  const replyLimit = chan && chan.kind === 'group' ? 5 : 4;
+  const replyLimit = (chan && chan.kind === 'group' ? 5 : 4) - (msgSeq - 1);
   let usedSeq = 0;
   const sendSlot = async (content, opts) => {
     if (!notifyQQ || !chan) return false;
@@ -1770,14 +1513,21 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
   let streamId = null;
   let streamIndex = 0;
   let streamLen = 0;
+  let progress = Promise.resolve();
   const streamCap = 2000;
   // 流式气泡一旦开了就必须收尾，否则 QQ 那边永远停在"⏳ 正在处理…"（成功/取消/报错三条路都要收）
   const closeStream = async (tail) => {
     if (!streamId || !chan) return false;
+    await progress;
     const id = streamId;
     streamId = null;
-    const body = tail ? '\n\n' + tail : '';
-    return streamChunk(bot, chan.target, id, ++streamIndex, body, true, msgId, msgSeq).catch(() => false);
+    const parts = tail ? chunkText(tail, 600) : [''];
+    for (const [i, part] of parts.entries()) {
+      const ok = await streamChunk(bot, chan.target, id, ++streamIndex,
+        (i === 0 && part ? '\n\n' : '') + part, i === parts.length - 1, msgId, msgSeq).catch(() => false);
+      if (!ok) return false;
+    }
+    return true;
   };
   if (cfg.qqStream && notifyQQ && chan && chan.kind === 'c2c' && msgId) {
     streamId = await streamOpen(bot, chan.target, '⏳ 正在处理…', msgId, msgSeq).catch(() => null);
@@ -1794,20 +1544,21 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
   const progressPing = () => {
     if (!running.get(userKey)) return;
     const proc = activeProcs.get(userKey);
-    if (!proc || proc.exitCode !== null) { running.delete(userKey); return; }
+    if (!proc || proc.exitCode !== null) return;
     if (streamId) {
       // 流式气泡本身就是存活信号，不再额外发提示
     } else if (useTyping && usedSeq < 2) {
       usedSeq += 1;
-      chan.typing(msgId, 1, 60).catch(() => {});
+      chan.typing(msgId, msgSeq, 60).catch(() => {});
     } else if (!useTyping && notifyQQ && chan && usedSeq < replyLimit - 1) {
       sendSlot('处理中…').catch(() => {});
     }
     progressTimer = setTimeout(progressPing, useTyping ? 50000 : 120000);
   };
-  if (useTyping) { usedSeq += 1; chan.typing(msgId, 1, 60).catch(() => {}); }
+  if (useTyping) { usedSeq += 1; chan.typing(msgId, msgSeq, 60).catch(() => {}); }
   if (!streamId) progressTimer = setTimeout(progressPing, useTyping ? 50000 : 120000);
   try {
+    if (cancelled.has(userKey)) throw Error('已取消');
     // 2026-10-11 用户要求：每条消息把「当前话题名」一并带给模型——机器人的 AGENTS.md 里有按话题名分流的规则
     // 某些机器人会按题名把任务路由到其他本地项目，而模型本来看不到题名。
     // 只作上下文，明确让模型不要写进回复；聊天记录存的仍是 displayText，不含这行附注。
@@ -1818,7 +1569,21 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
       userKey,
       bot.projectDir,
       userKey + ':' + topicId,
-      { botId: bot.id, topicId, ownerKey: userKey }
+      { botId: bot.id, topicId, ownerKey: userKey },
+      { home: managedDir(BRIDGE_DIR, 'public-codex', 'qq', bot.id),
+        route: menuForQQ.allowed(st.topics[topicId]?.modelRoute), onProgress: () => {
+        if (env.QQ_PROGRESS !== '1' || !notifyQQ || !chan) return;
+        if (streamId) {
+          progress = progress.then(async () => {
+            const status = ' · 开始处理';
+            if (await streamChunk(bot, chan.target, streamId, ++streamIndex, status, false, msgId, msgSeq)) {
+              streamLen += status.length;
+            }
+          }).catch(() => {});
+        } else if (usedSeq < replyLimit - 1) {
+          void sendSlot('Codex 已开始处理。').catch(() => {});
+        }
+      } }
     );
     if (cancelled.has(userKey)) { cancelled.delete(userKey); await closeStream('（已取消）'); return { ok: false, reason: 'cancelled' }; }
     log(`[${bot.id}] codex done, reply length:`, reply.length);
@@ -1836,15 +1601,20 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
     }
     // 回复里的 <qqfile>路径</qqfile> 是"把文件发给用户"的声明，正文里不显示这些标签
     const { text: replyTextBase, paths: mediaPaths } = extractMediaPaths(reply);
-    const replyText = inboxNote ? replyTextBase + '\n\n' + inboxNote : replyTextBase;
+    const usageTopic = st.topics[topicId];
+    const priorWarning = usageTopic?.inputWarning;
+    const warning = usageWarning(usageTopic, Number(env.QQ_INPUT_TOKEN_WARNING));
+    if (priorWarning !== usageTopic?.inputWarning) persistTopics();
+    const replyText = [replyTextBase, inboxNote, warning].filter(Boolean).join('\n\n');
     const sentFiles = [];
     if (notifyQQ && chan) {
       let streamed = false;
       if (streamId) {
+        await progress;
         const fits = streamLen + replyText.length + 2 <= streamCap;
         const ok = await closeStream(fits ? replyText : '');
         if (ok) {
-          streamed = true;
+          streamed = fits;
           if (!fits) log(`[${bot.id}] 正文超出流式上限，仅收尾气泡，正文另发`);
           log(`[${bot.id}] 流式消息已收尾`);
         } else {
@@ -1900,6 +1670,12 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
     }
     running.delete(userKey);
     broadcastStatus(bot);
+    const queue = queuedQQ.get(userKey);
+    const next = queue?.shift();
+    if (!queue?.length) queuedQQ.delete(userKey);
+    if (next && topicId === ensureTopic(bot) && !cancelled.has(userKey)) {
+      void processBotText(bot, next.text, next.text, { ...next, notifyQQ: true }).catch(() => {});
+    }
   }
 }
 
@@ -1907,7 +1683,7 @@ const PANEL_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-        <title>QQ Bot Bridge v1.1.0</title>
+        <title>QQ Bot Bridge v1.2.0-rc.1</title>
 <style>
 body{font-family:system-ui,"Microsoft YaHei",sans-serif;margin:0;background:#f5f6f8;color:#222}
 header{display:flex;align-items:center;gap:12px;padding:10px 14px;background:#fff;border-bottom:1px solid #e3e5e8}
@@ -1934,7 +1710,7 @@ button.ghost{background:#fff;color:#1f6feb;border:1px solid #1f6feb}
 </head>
 <body>
 <header>
-        <h1>QQ Bot Bridge v1.1.0</h1>
+        <h1>QQ Bot Bridge v1.2.0-rc.1</h1>
   <div id="bots"></div>
   <button class="ghost" id="icloud" title="在资源管理器中打开 iCloud Codex 文件夹">打开 iCloud 文件夹</button>
 </header>
@@ -2014,24 +1790,51 @@ loadBots(); connectSSE();
 </body>
 </html>`;
 
-function panelOriginOk(req) {
-  const origin = req.headers.origin;
-  if (!origin) return true;
-  try {
-    const u = new URL(origin);
-    return u.hostname === '127.0.0.1' || u.hostname === 'localhost';
-  } catch { return false; }
-}
-
 function startPanelServer() {
-  const server = createServer((req, res) => {
-    const url = new URL(req.url, `http://127.0.0.1:${cfg.panelPort}`);
+  const dotEnabled = env.DOT_ENABLED === '1';
+  const dotKeys = JSON.parse(dotEnabled ? env.DOT_KEYS_JSON || '{}' : '{}');
+  if (panelEnabled && Object.values(dotKeys).some(entry => entry?.token?.toLowerCase() === env.PANEL_TOKEN.toLowerCase())) {
+    throw Error('Dot and panel tokens must differ');
+  }
+  const dot = createDotLocal({
+    enabled: dotEnabled,
+    keys: dotKeys,
+    workspaces: Object.fromEntries((dotEnabled ? String(env.DOT_WORKSPACES || '').split(',').map(s => s.trim()).filter(Boolean) : []).map(name => [name, name])),
+    timeoutMs: Number(env.DOT_TIMEOUT_MS || 120000),
+    run: ({ text, workspace, owner, thread, signal }) => runCodexAttempt(text, 'dot:' + randomUUID(),
+      managedDir(BRIDGE_DIR, 'public-workspaces', 'dot', owner, workspace), thread,
+      { signal, home: managedDir(BRIDGE_DIR, 'public-codex', 'dot', owner) })
+  });
+  const server = createServer({ requestTimeout: 15000 }, (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
     const p = url.pathname;
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+    if (!localRequest(req, cfg.panelPort)) { res.writeHead(403); res.end(); return; }
+    if (p.startsWith('/api/dot/')) {
+      if (req.headers.origin) { res.writeHead(403); res.end(); return; }
+      void dot(req, res, p).catch(() => { if (!res.headersSent) res.writeHead(500); res.end(); });
+      return;
+    }
+    const enabled = ['/', '/api/bots', '/api/topics', '/api/topic', '/api/chat', '/api/send', '/api/avatar', '/events'];
+    if (!enabled.includes(p)) { res.writeHead(404); res.end(); return; }
+    if (p !== '/api/bots') {
+      if (!panelEnabled) { res.writeHead(403); res.end('Local panel token required'); return; }
+      if (!authenticated(req, env.PANEL_TOKEN, true)) {
+        res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="QQ Bridge", charset="UTF-8"' });
+        res.end(); return;
+      }
+    }
+    if (req.method === 'POST' && (req.headers['content-type'] !== 'application/json' ||
+        req.headers.origin !== 'http://127.0.0.1:' + cfg.panelPort)) { res.writeHead(403); res.end(); return; }
+    if (req.method === 'POST') {
+      let bytes = 0;
+      req.on('data', chunk => { bytes += chunk.length; if (bytes > 32768) req.destroy(); });
+    }
     try {
-      if (p !== '/' && !panelOriginOk(req)) {
-        res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('forbidden');
-        return;
+      if (!authenticated(req, env.PANEL_TOKEN, true) && p === '/api/bots') {
+        res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('[]'); return;
       }
       if (req.method === 'GET' && p === '/') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -2063,6 +1866,7 @@ function startPanelServer() {
         let topic = url.searchParams.get('topic');
         if (bot) {
           if (!topic) topic = ensureTopic(bot);
+          if (!Object.hasOwn(botTopics(bot).topics, topic)) { res.writeHead(404); res.end(); return; }
           loadTranscriptHistory(bot, topic);
         }
         res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -2088,9 +1892,12 @@ function startPanelServer() {
             res.end(JSON.stringify({ ok: false, error: '缺少 bot' }));
             return;
           }
+          const key = bot.owner ? ownerKey(bot) : 'panel:' + bot.id;
+          if (running.get(key)) { res.writeHead(409); res.end(); return; }
           const action = String(data.action || '');
           const st = botTopics(bot);
           const topic = String(data.topic || '');
+          if (topic && !Object.hasOwn(st.topics, topic)) { res.writeHead(404); res.end(); return; }
           let msg = '';
           if (action === 'new') {
             const id = newTopic(bot, data.name);
@@ -2135,8 +1942,6 @@ function startPanelServer() {
             return;
           }
           broadcastTopics(bot);
-          const openid = botLastContact.get(bot.id) || '';
-          if (openid) sendC2CText(bot, openid, msg, null, 1).catch(() => {});
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ ok: true, current: botTopics(bot).current, topics: activeTopicList(bot), msg }));
         });
@@ -2147,185 +1952,16 @@ function startPanelServer() {
           let data = {};
           try { data = JSON.parse(body); } catch {}
           const bot = cfg.bots.find(b => b.id === data.bot);
-          const msg = String(data.message || '').trim();
+          const msg = typeof data.message === 'string' ? data.message.trim().slice(0, 16000) : '';
           if (!bot || !msg) {
             res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
             res.end(JSON.stringify({ ok: false, error: '缺少 bot 或 message' }));
             return;
           }
-          const pushQQ = !!data.pushQQ;
-          // 面板推送默认发给该机器人管理员（QQBOTS_JSON.adminOpenid），未配置时回退最近 QQ 会话对象
-          const targetOpenid = bot.adminOpenid || botLastContact.get(bot.id) || '';
-          let chan = null;
-          if (pushQQ && targetOpenid) {
-            chan = {
-              kind: 'c2c',
-              target: targetOpenid,
-              sender: targetOpenid,
-              send: (content, msgId, msgSeq) => sendC2CText(bot, targetOpenid, content, msgId, msgSeq),
-            };
-          }
-          const result = await processBotText(bot, buildPrompt(bot, msg), msg, { chan, notifyQQ: pushQQ && !!chan });
-          if (pushQQ && !chan) result.pushNote = '该机器人还没有最近的QQ会话，本次未推送到QQ';
+          const userKey = bot.owner ? ownerKey(bot) : 'panel:' + bot.id;
+          const result = await processBotText(bot, msg, msg, { userKey }).catch(() => ({ ok: false, error: '处理失败' }));
           res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify(result));
-        });
-      } else if (req.method === 'POST' && p === '/api/notify') {
-        let body = '';
-        req.on('data', c => { body += c; });
-        req.on('end', async () => {
-          let data = {};
-          try { data = JSON.parse(body); } catch {}
-          const bot = cfg.bots.find(b => b.id === data.bot);
-          const msg = String(data.message || '').trim();
-          if (!bot || !msg) {
-            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, error: '缺少 bot 或 message' }));
-            return;
-          }
-          const requested = String(data.openid || '');
-          let targets = [];
-          if (requested && requested !== 'all' && cfg.allowedOpenids.includes(requested)) {
-            targets = [requested];
-          } else if (requested === 'all' || cfg.broadcastNotify[bot.id]) {
-            const list = botContacts.get(bot.id) || {};
-            targets = Object.keys(list);
-            if (!targets.length) {
-              const last = botLastContact.get(bot.id) || '';
-              if (last) targets = [last];
-            }
-          } else {
-            const last = botLastContact.get(bot.id) || '';
-            if (last) targets = [last];
-          }
-          if (!targets.length) {
-            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, error: '没有可推送的QQ会话目标。请先让用户给该机器人发一条QQ消息，或传入白名单内的 openid。' }));
-            return;
-          }
-          let sent = 0;
-          const failed = [];
-          // markdown=true 时走 msg_type=2（发失败自动降级纯文本，见 sendMessage）
-          const mdOpts = data.markdown === true ? { markdown: true } : undefined;
-          for (const oid of targets) {
-            try {
-              if (await sendC2CText(bot, oid, msg, null, 1, mdOpts)) sent++;
-              else failed.push({ openid: oid, error: '发送失败（QQ 返回非 2xx）' });
-            } catch (e) {
-              failed.push({ openid: oid, error: String(e.message).slice(0, 120) });
-            }
-            if (targets.length > 1) await new Promise(r => setTimeout(r, 150));
-          }
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: sent > 0, sent, failed, total: targets.length }));
-        });
-      } else if (req.method === 'POST' && p === '/api/file') {
-        // 把本机文件发到 QQ：{bot, path, openid?}
-        // 目标口径与 /api/notify 完全一致（2026-09-21 改，此前是"省略 openid 一律发管理员"）：
-        //   省略 openid = 按该机器人群发开关 broadcastNotify：开=发所有联系人，关=发管理员（回退最近会话）；
-        //   openid="all" = 强制群发；白名单内 openid = 强制单发（绕过开关）。
-        // 单聊富媒体是按用户上传的（file_info 与 user_openid 绑定），所以群发时逐个目标各上传一次。
-        let body = '';
-        req.on('data', c => { body += c; });
-        req.on('end', async () => {
-          let data = {};
-          try { data = JSON.parse(body); } catch {}
-          const bot = cfg.bots.find(b => b.id === data.bot);
-          const filePath = String(data.path || '').trim();
-          if (!bot || !filePath) {
-            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, error: '缺少 bot 或 path' }));
-            return;
-          }
-          const requested = String(data.openid || '').trim();
-          let targets = [];
-          if (requested && requested !== 'all' && cfg.allowedOpenids.includes(requested)) {
-            targets = [requested];
-          } else if (requested === 'all' || cfg.broadcastNotify[bot.id]) {
-            targets = Object.keys(botContacts.get(bot.id) || {});
-            if (!targets.length) {
-              const last = bot.adminOpenid || botLastContact.get(bot.id) || '';
-              if (last) targets = [last];
-            }
-          } else {
-            const last = bot.adminOpenid || botLastContact.get(bot.id) || '';
-            if (last) targets = [last];
-          }
-          if (!targets.length) {
-            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-            res.end(JSON.stringify({ ok: false, error: '没有可推送的QQ会话目标，请先让用户给该机器人发一条QQ消息，或传入白名单内的 openid。' }));
-            return;
-          }
-          let sent = 0;
-          const failed = [];
-          for (const oid of targets) {
-            const chan = {
-              kind: 'c2c',
-              target: oid,
-              sender: oid,
-              send: (content, msgId, msgSeq, opts) => sendC2CText(bot, oid, content, msgId, msgSeq, opts),
-            };
-            try {
-              const info = await uploadMedia(bot, chan, filePath);
-              if (!info) {
-                failed.push({ openid: oid, error: '上传失败，详见 logs/bridge.log 里的 err_code 行' });
-              } else if (await sendMedia(bot, chan, info, null, 1)) {
-                sent += 1;
-              } else {
-                failed.push({ openid: oid, error: '发送失败（QQ 返回非 2xx）' });
-              }
-            } catch (e) {
-              failed.push({ openid: oid, error: String(e.message).slice(0, 120) });
-            }
-            if (targets.length > 1) await new Promise(r => setTimeout(r, 150));
-          }
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: sent > 0, file: path.basename(filePath),
-            sent, failed, total: targets.length }));
-        });
-      } else if (req.method === 'POST' && p === '/api/open-icloud') {
-        try {
-          mkdirSync(cfg.icloudDir, { recursive: true });
-          execFile('explorer.exe', [cfg.icloudDir]);
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true }));
-        } catch (e) {
-          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: false, error: e.message }));
-        }
-      } else if (req.method === 'GET' && p === '/api/settings') {
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ ok: true, icloudDir: cfg.icloudDir, broadcastNotify: cfg.broadcastNotify }));
-      } else if (req.method === 'POST' && p === '/api/settings') {
-        let body = '';
-        req.on('data', c => { body += c; });
-        req.on('end', () => {
-          let data = {};
-          try { data = JSON.parse(body); } catch {}
-          if (data.icloudDir !== undefined && data.icloudDir !== null) {
-            const dir = String(data.icloudDir).trim().replace(/[\\/]+$/, '');
-            const valid = /^[a-zA-Z]:[\\/]/.test(dir) || /^\\/.test(dir);
-            if (!valid) {
-              res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
-              res.end(JSON.stringify({ ok: false, error: '路径无效，请输入本机绝对路径' }));
-              return;
-            }
-            try {
-              mkdirSync(dir, { recursive: true });
-              cfg.icloudDir = dir;
-              setEnvValue(ENV_FILE, 'ICLOUD_DIR', dir);
-            } catch (e) {
-              res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-              res.end(JSON.stringify({ ok: false, error: e.message }));
-              return;
-            }
-          }
-          if (typeof data.broadcastNotify === 'boolean' && data.bot && cfg.broadcastNotify[data.bot] !== undefined) {
-            cfg.broadcastNotify[data.bot] = data.broadcastNotify;
-            persistSettings();
-          }
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, icloudDir: cfg.icloudDir, broadcastNotify: cfg.broadcastNotify }));
         });
       } else if (req.method === 'GET' && p === '/events') {
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
@@ -2339,7 +1975,7 @@ function startPanelServer() {
       try { res.writeHead(500); res.end(); } catch {}
     }
   });
-  server.listen(cfg.panelPort, '127.0.0.1', () => log('panel server: http://127.0.0.1:' + cfg.panelPort));
+  return server.listen(cfg.panelPort, '127.0.0.1', () => log('panel server: http://127.0.0.1:' + cfg.panelPort));
 }
 
 // ---------- C2C handling ----------
@@ -2350,6 +1986,18 @@ function appendTranscript(bot, topicId, role, text) {
     mkdirSync(path.dirname(topicFile(bot, topicId)), { recursive: true });
     appendFileSync(topicFile(bot, topicId), line + '\n');
   } catch (e) { log('transcript error:', e.message); }
+}
+
+function safeOwnerPaths(bot, candidates) {
+  if (!filesEnabled || !bot.owner || !Array.isArray(candidates)) return [];
+  const root = ownerDirectory(BRIDGE_DIR, bot.id, bot.owner);
+  return candidates.slice(-12).filter(candidate => {
+    try { outboundFile(root, candidate, MEDIA_MAX_BYTES); return true; } catch { return false; }
+  });
+}
+
+function ownerKey(bot) {
+  return 'qq-owner:' + bot.id + ':' + createHash('sha256').update(bot.owner).digest('hex');
 }
 
 function makeChannel(bot, d) {
@@ -2379,46 +2027,17 @@ function makeChannel(bot, d) {
 }
 
 async function onChatMessage(bot, d) {
+  if (!qqIdentity(bot.owner, d)) return;
   const msgId = d.id;
   const chan = makeChannel(bot, d);
   const openid = chan.sender;
-  let content = (d.content || '').trim();
-  // 事件体里没有 msg_seq（它是发送侧的回复序号，用于避免同一条消息重复回复），
-  // 之前这里读 d.msg_seq 永远是 undefined→1。被动回复序号改为本地维护：1 给存活提示，2 起给正文。
+  let content = typeof d.content === 'string' ? d.content.trim().slice(0, 16000) : '';
   const msgSeq = 1;
   const topicId = ensureTopic(bot);
-
-  if (!chan.target || !openid) return;
-  if (chan.kind === 'c2c') {
-    // 所有聊过天的用户都登记为联系人（群发推送用），不限于白名单；任务执行仍受白名单限制
-    const list = botContacts.get(bot.id) || {};
-    const uname = (d && d.author && d.author.username) ? String(d.author.username) : '';
-    list[openid] = { name: uname, lastActiveAt: Date.now() };
-    botContacts.set(bot.id, list);
-    persistContacts();
-  }
-  if (!chan.allow) {
-    const safeMode = !cfg.allowedOpenids.length;
-    log(`[${bot.id}] ignored unauthorized sender:`, openid, 'in', chan.kind, safeMode ? '(safe mode: whitelist empty)' : '');
-    if (safeMode && chan.kind === 'c2c' && !onboardingSent.has(openid)) {
-      onboardingSent.add(openid);
-      await chan.send(
-        '当前为安全模式：白名单未配置，我不会执行任何任务。\n' +
-        '请把 logs/bridge.log 中的 openid（' + openid + '）加入 .env 的 ALLOWED_OPENIDS，然后重启。',
-        msgId, msgSeq
-      ).catch(() => {});
-    }
-    return;
-  }
-  if (chan.kind === 'c2c') {
-    lastContact = { bot, openid };
-    botLastContact.set(bot.id, openid);
-    persistLastContact();
-  }
-  const ownerMatch = cfg.allowedOpenids.includes(authorUserOpenid(d));
-  const userKey = ownerMatch ? `qq:${bot.id}` : `${chan.kind}:${openid}`; // 白名单用户按机器人分开上下文
-  if (recentMsg.has(msgId)) return;
-  recentMsg.set(msgId, Date.now());
+  const userKey = ownerKey(bot);
+  const dedupId = bot.id + ':' + msgId;
+  if (recentMsg.has(dedupId)) return;
+  recentMsg.set(dedupId, Date.now());
   if (recentMsg.size > 500) {
     const now = Date.now();
     for (const [k, v] of recentMsg) if (now - v > 300000) recentMsg.delete(k);
@@ -2447,7 +2066,7 @@ async function onChatMessage(bot, d) {
     return;
   }
 
-  const attachments = Array.isArray(d.attachments) ? d.attachments : [];
+  const attachments = filesEnabled && Array.isArray(d.attachments) ? d.attachments.slice(0, 3) : [];
   const saved = [];
   const voiceTexts = [];
   const voiceFiles = [];
@@ -2509,13 +2128,15 @@ async function onChatMessage(bot, d) {
   if (voiceText) {
     prompt = `（用户发来语音消息，以下是语音转文字结果；原始音频已归档在：${voiceFiles.join('；')}）\n${prompt}`;
   }
-  const known = recentFiles[userKey] || [];
+  const known = safeOwnerPaths(bot, recentFiles[userKey]);
   if (known.length) {
     prompt += `\n\n（用户此前通过 QQ 发来的文件已归档在收件箱：\n${known.join('\n')}\n若用户要求分析/处理其中某个文件，请读取对应文件；否则无需理会）`;
   }
   if (!prompt) return;
 
   // 语音消息在聊天记录/面板里标记 [语音]，命令匹配时会剥掉这个前缀（见 processBotText 里的 t）
+  if (filesEnabled) prompt += '\n\n经授权回传文件时，把文件放在本 QQ 用户的专属目录 '
+    + ownerDirectory(BRIDGE_DIR, bot.id, bot.owner) + '，回复使用 <qqfile>文件名</qqfile>。';
   const displayText = voiceText ? `[语音] ${voiceText}` : content;
   log(`[${bot.id}] msg from`, openid, `(${chan.kind}):`, displayText.slice(0, 120));
   await processBotText(bot, prompt, displayText, {
@@ -2530,13 +2151,16 @@ function authorUserOpenid(d) {
 // ---------- WebSocket gateway ----------
 async function connectGateway(bot) {
   const gw = await apiGet(bot, '/gateway/bot');
-  bot.ws = new WebSocket(gw.url);
-  bot.ws.onopen = () => { log(`[${bot.id}] ws open:`, gw.url); bot.reconnectDelay = 3000; };
+  const gateway = new URL(gw.url);
+  if (gateway.protocol !== 'wss:' || !['api.bot.qq.com', 'api.sgroup.qq.com'].includes(gateway.hostname) ||
+      gateway.port || gateway.username || gateway.password || gateway.hash) throw Error('Untrusted gateway');
+  bot.ws = new WebSocket(gateway.href);
+  bot.ws.onopen = () => { bot.reconnectDelay = 3000; };
   bot.ws.onmessage = ev => {
     try {
-      handleWsMessage(bot, JSON.parse(ev.data));
-    } catch (e) {
-      log(`[${bot.id}] ws parse error:`, e.message);
+      void handleWsMessage(bot, JSON.parse(ev.data)).catch(() => log('QQ gateway handler failed'));
+    } catch {
+      log('QQ gateway message rejected');
     }
   };
   bot.ws.onclose = ev => {
@@ -2574,26 +2198,16 @@ async function handleWsMessage(bot, msg) {
     case 11:
       break;
     case 0:
-      if (msg.s) bot.lastSeq = msg.s;
+      if (Number.isInteger(msg.s)) bot.lastSeq = msg.s;
       if (msg.t === 'READY') {
         bot.sessionId = msg.d && msg.d.session_id;
-        log(`[${bot.id}] READY, session:`, bot.sessionId);
+        log('QQ gateway ready');
         bot.online = true;
         broadcastStatus(bot);
       } else if (msg.t === 'C2C_MESSAGE_CREATE' || msg.t === 'GROUP_AT_MESSAGE_CREATE') {
         // 带上 msg_id：流式 / 引用 / 撤回排查都要它（2026-09-25 加）
-        log(`[${bot.id}] event:`, msg.t, (msg.d && msg.d.id) ? `msg_id=${msg.d.id}` : '');
-        onChatMessage(bot, msg.d).catch(e => log(`[${bot.id}] chat handler error:`, e.message));
-      } else if (msg.t === 'FRIEND_ADD' || msg.t === 'FRIEND_DEL') {
-        const fd = msg.d || {};
-        const fOpenid = (fd.author && fd.author.user_openid) || fd.user_openid || fd.openid || '';
-        log(`[${bot.id}] event:`, msg.t, fOpenid ? `openid=${fOpenid}` : '(无 openid 字段)');
-        if (msg.t === 'FRIEND_ADD' && fOpenid) {
-          const list = botContacts.get(bot.id) || {};
-          const uname = (fd.author && fd.author.username) ? String(fd.author.username) : '';
-          list[fOpenid] = { name: uname, lastActiveAt: Date.now() };
-          botContacts.set(bot.id, list);
-          persistContacts();
+        if (msg.t === 'C2C_MESSAGE_CREATE' && msg.d) {
+          await onChatMessage(bot, msg.d).catch(() => log('QQ message handler failed'));
         }
       } else {
         log(`[${bot.id}] event (ignored):`, msg.t);
@@ -2605,42 +2219,9 @@ async function handleWsMessage(bot, msg) {
 }
 
 // ---------- self test ----------
-async function selfTest() {
-  for (const bot of cfg.bots) {
-    log(`[${bot.id}] self-test start`);
-    const token = await getAccessToken(bot);
-    log(`[${bot.id}] token ok`);
-    const gw = await apiGet(bot, '/gateway/bot');
-    log(`[${bot.id}] gateway:`, gw.url);
-    await new Promise((resolve, reject) => {
-      bot.ws = new WebSocket(gw.url);
-      const timer = setTimeout(() => { reject(new Error('self-test timeout')); }, 15000);
-      bot.ws.onmessage = ev => {
-        try {
-          const msg = JSON.parse(ev.data);
-          if (msg.op === 10) {
-            bot.ws.send(JSON.stringify({ op: 2, d: { token: `QQBot ${token}`, intents: 1 << 25, shard: [0, 1] } }));
-          } else if (msg.op === 0 && msg.t === 'READY') {
-            clearTimeout(timer);
-            log(`[${bot.id}] self-test READY ok, session:`, msg.d.session_id);
-            bot.ws.close();
-            resolve();
-          }
-        } catch (e) {}
-      };
-      bot.ws.onerror = () => reject(new Error('ws error'));
-      bot.ws.onclose = ev => {
-        if (ev.code !== 1000) reject(new Error('ws closed: ' + ev.code));
-      };
-    });
-  }
-  log('self-test done');
-  process.exit(0);
-}
-
 // ---------- main ----------
 async function main() {
-  if (cfg.selfTest) return selfTest();
+  if (cfg.selfTest) { console.log('Use node --test offline.test.mjs for offline verification'); return; }
   log('bridge starting, bots:', cfg.bots.map(b => b.id).join(', '), '| workDir:', cfg.workDir);
   log('回复通道: API 域名 api.bot.qq.com | markdown=on | 存活提示=' + cfg.pingStyle
     + ' | 流式消息=' + (cfg.qqStream ? 'on' : 'off（QQ 侧暂未开放，接口返回 50015001）'));
@@ -2650,20 +2231,19 @@ async function main() {
     log('whitelist entries:', cfg.allowedOpenids.length);
   }
   for (const bot of cfg.bots) {
-    connectGateway(bot).catch(e => log(`[${bot.id}] connect failed:`, e.message));
+    if (qqEnabled && bot.owner) connectGateway(bot).catch(() => log('QQ gateway unavailable'));
   }
   for (const bot of cfg.bots) ensureTopic(bot);
-  for (const bot of cfg.bots) backfillHistoryFromLog(bot);
-  for (const bot of cfg.bots) backfillRepliesFromSessions(bot);
   for (const bot of cfg.bots) loadTranscriptHistory(bot, ensureTopic(bot));
-  startWatchDir();
+
   startPanelServer();
 }
 
-main().catch(e => {
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) main().catch(e => {
   log('fatal:', e.message);
   process.exit(1);
 });
 
-process.on('uncaughtException', e => log('uncaught:', e.message));
-process.on('unhandledRejection', e => log('unhandled:', e && e.message));
+
+export { onChatMessage, startPanelServer, cfg, bots, sessions };
+export function useOfflineCodex(launch) { launchCodex = launch; }
