@@ -6,6 +6,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 import { alias, authenticated, localRequest, managedDir, ownerDirectory, outboundFile, qqAssetUrl,
   qqIdentity, qqOwner, secretOk, downloadBytes, codexEnvironment, codexPolicy } from './public-access.mjs';
+import { createGroupChat } from './qq-group.mjs';
 import { createDotLocal } from './dot-local.mjs';
 import { qqModelMenu } from './qq-models.mjs';
 import { deepseekBalance, tokenUsage, usageWarning } from './usage-tools.mjs';
@@ -243,6 +244,14 @@ function sendC2CText(bot, openid, content, msgId, msgSeq, opts) {
 
 function sendGroupText(bot, groupOpenid, content, msgId, msgSeq, opts) {
   return sendMessage(bot, `/v2/groups/${groupOpenid}/messages`, content, msgId, msgSeq, opts);
+}
+
+let groupChat;
+try {
+  groupChat = createGroupChat({ base: BRIDGE_DIR, env, bots, send: sendGroupText,
+    launch: (...args) => launchCodex(...args), onError: () => log('QQ group worker or reply failed') });
+} catch {
+  log('QQ group configuration rejected; group gateway disabled');
 }
 
 // 输入中状态（msg_type=6）：聊天里显示"正在输入"，替代过去每 2 分钟一条"处理中…"文本。
@@ -1733,7 +1742,7 @@ const PANEL_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-        <title>QQ Bot Bridge v1.2.0-rc.4</title>
+        <title>QQ Bot Bridge v1.2.0-rc.5</title>
 <style>
 body{font-family:system-ui,"Microsoft YaHei",sans-serif;margin:0;background:#f5f6f8;color:#222}
 header{display:flex;align-items:center;gap:12px;padding:10px 14px;background:#fff;border-bottom:1px solid #e3e5e8}
@@ -1760,7 +1769,7 @@ button.ghost{background:#fff;color:#1f6feb;border:1px solid #1f6feb}
 </head>
 <body>
 <header>
-        <h1>QQ Bot Bridge v1.2.0-rc.4</h1>
+        <h1>QQ Bot Bridge v1.2.0-rc.5</h1>
   <div id="bots"></div>
   <button class="ghost" id="icloud" title="在资源管理器中打开 iCloud Codex 文件夹">打开 iCloud 文件夹</button>
 </header>
@@ -2052,19 +2061,6 @@ function ownerKey(bot) {
 
 function makeChannel(bot, d) {
   const author = d.author || {};
-  if (d.group_openid) {
-    const sender = author.user_openid || author.member_openid || '';
-    const allow = !!cfg.allowedOpenids.length
-      && !!sender
-      && cfg.allowedOpenids.includes(sender);
-    return {
-      kind: 'group',
-      target: d.group_openid,
-      sender,
-      allow,
-      send: (content, msgId, msgSeq, opts) => sendGroupText(bot, d.group_openid, content, msgId, msgSeq, opts),
-    };
-  }
   const sender = author.user_openid || '';
   return {
     kind: 'c2c',
@@ -2289,6 +2285,8 @@ async function handleWsMessage(bot, msg, ws, policy) {
         bot.online = true;
         bot.reconnectDelay = policy.initialDelay;
         broadcastStatus(bot);
+      } else if (msg.t === 'GROUP_AT_MESSAGE_CREATE') {
+        if (bot.online) await groupChat?.accept(bot, msg.d).catch(() => log('QQ group message rejected'));
       } else if (msg.t === 'C2C_MESSAGE_CREATE') {
         if (bot.online && msg.d) {
           await onChatMessage(bot, msg.d).catch(() => log('QQ message handler failed'));
@@ -2315,7 +2313,7 @@ async function main() {
     log('whitelist entries:', cfg.allowedOpenids.length);
   }
   for (const bot of cfg.bots) {
-    if (qqEnabled && bot.owner) void startQQGateway(bot);
+    if (qqEnabled && (bot.owner || groupChat?.hasBot(bot.id))) void startQQGateway(bot);
   }
   for (const bot of cfg.bots) ensureTopic(bot);
   for (const bot of cfg.bots) loadTranscriptHistory(bot, ensureTopic(bot));

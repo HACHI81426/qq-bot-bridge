@@ -72,7 +72,7 @@ test('QQ gateway reconnect, quoted stream rotation, ordered remainder, and steer
   const trace = join(dir, 'trace.jsonl');
   const abort = new AbortController();
   try {
-    for (const name of ['bridge.mjs', 'dot-local.mjs', 'public-access.mjs', 'app-server.mjs', 'live-qq.mjs',
+    for (const name of ['bridge.mjs', 'dot-local.mjs', 'qq-group.mjs', 'public-access.mjs', 'app-server.mjs', 'live-qq.mjs',
       'usage-tools.mjs', 'qq-models.mjs', 'panel.html']) await copyFile(join(root, name), join(dir, name));
     await writeFile(join(dir, '.env'), [
       'QQBOTS_JSON=[{"accountId":"demo","name":"Demo","appId":"fixture-app","clientSecret":"fixture-only","adminOpenid":"owner"},{"accountId":"second","name":"Second","appId":"second-app","clientSecret":"fixture-only","adminOpenid":"other"}]',
@@ -189,7 +189,7 @@ test('QQ simple progress selects per bot, rotates on ordinary steer, and deliver
   const trace = join(dir, 'trace.jsonl');
   const prior = globalThis.fetch;
   try {
-    for (const name of ['bridge.mjs', 'dot-local.mjs', 'public-access.mjs', 'app-server.mjs',
+    for (const name of ['bridge.mjs', 'dot-local.mjs', 'qq-group.mjs', 'public-access.mjs', 'app-server.mjs',
       'live-qq.mjs', 'usage-tools.mjs', 'qq-models.mjs', 'panel.html']) await copyFile(join(root, name), join(dir, name));
     const app = { accountId: 'demo', appId: 'fixture-app', clientSecret: 'fixture-only', adminOpenid: 'owner' };
     await writeFile(join(dir, '.env'), [

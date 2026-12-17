@@ -82,7 +82,7 @@ export function openAppServer({ executable, cwd, home, launch = spawn, onEvent =
   child.on('close', () => { fail(); closeResolve(); });
   onChild?.(child);
   async function initialize() {
-    await request('initialize', { clientInfo: { name: 'qq-bot-bridge', version: '1.2.0-rc.3' },
+    await request('initialize', { clientInfo: { name: 'qq-bot-bridge', version: '1.2.0-rc.5' },
       capabilities: { experimentalApi: false } });
     write({ method: 'initialized' });
   }
@@ -120,6 +120,7 @@ export async function appServerTurn(options) {
       outputSize += params.delta.length;
       if (outputSize > 200000) { void session.close(); return; }
       if (commentaryItems.has(params.itemId)) return;
+      if (options.finalOnly) return;
       items.set(params.itemId, (items.get(params.itemId) || '') + params.delta);
       options.onDelta?.(params.delta);
     } else if (method === 'item/completed' && params.item?.type === 'agentMessage' &&
@@ -130,7 +131,9 @@ export async function appServerTurn(options) {
         commentaryItems.add(params.item.id);
         items.delete(params.item.id);
         options.onCommentary?.(params.item.text.slice(0, 1000));
-      } else items.set(params.item.id, params.item.text.slice(0, 12000));
+      } else if (!options.finalOnly || params.item.phase === 'final_answer') {
+        items.set(params.item.id, params.item.text.slice(0, 12000));
+      }
     } else if (method === 'thread/tokenUsage/updated') {
       const last = params.tokenUsage?.last;
       usage = tokenUsage({ input_tokens: last?.inputTokens, cached_input_tokens: last?.cachedInputTokens,

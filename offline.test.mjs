@@ -200,7 +200,7 @@ test('actual versus unknown token data, estimated cost, quota snapshot and balan
 
 async function copyBridge(t) {
   const dir = await temp(t);
-  for (const name of ['bridge.mjs', 'dot-local.mjs', 'qq-models.mjs', 'public-access.mjs', 'usage-tools.mjs', 'app-server.mjs', 'live-qq.mjs', 'panel.html']) {
+  for (const name of ['bridge.mjs', 'dot-local.mjs', 'qq-group.mjs', 'qq-models.mjs', 'public-access.mjs', 'usage-tools.mjs', 'app-server.mjs', 'live-qq.mjs', 'panel.html']) {
     await copyFile(join(root, name), join(dir, name));
   }
   return dir;
