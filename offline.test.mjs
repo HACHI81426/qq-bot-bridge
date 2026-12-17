@@ -138,7 +138,7 @@ test('actual versus unknown token data, estimated cost, quota snapshot and balan
 
 async function copyBridge(t) {
   const dir = await temp(t);
-  for (const name of ['bridge.mjs', 'dot-local.mjs', 'qq-models.mjs', 'public-access.mjs', 'usage-tools.mjs', 'panel.html']) {
+  for (const name of ['bridge.mjs', 'dot-local.mjs', 'qq-models.mjs', 'public-access.mjs', 'usage-tools.mjs', 'app-server.mjs', 'live-qq.mjs', 'panel.html']) {
     await copyFile(join(root, name), join(dir, name));
   }
   return dir;
@@ -176,7 +176,7 @@ test('default entry only exposes redacted tray probe; Dot and admin routes close
   }
 });
 
-test('QQ production handler: streamed text, progress, follow-up queue and restart resume', async t => {
+test('QQ exec compatibility: progress, refused steer, attachments and restart resume', async t => {
   const dir = await copyBridge(t);
   const app = { accountId: 'demo', name: 'Demo', appId: 'fixture-app', clientSecret: 'fixture-only' };
   await writeFile(join(dir, '.env'), [
@@ -222,13 +222,9 @@ test('QQ production handler: streamed text, progress, follow-up queue and restar
     " const first=send('first','hello');",
     " for(let i=0;i<100&&!seen.length;i++) await sleep(5);",
     " await send('plus','追加 继续'); await first;",
-    " for(let i=0;i<200&&!events.some(e=>e.msg_id==='plus'&&e.input_state===10);i++) await sleep(10);",
-    " assert.equal(seen.length,2); assert.ok(seen[0].includes('model_reasoning_effort=\"high\"'));",
-    " assert.ok(seen[1].includes(thread));",
-    " assert.ok(events.some(e=>e.msg_id==='first'&&e.input_state===1&&e.index===0));",
-    " assert.ok(events.some(e=>e.msg_id==='first'&&e.input_state===1&&e.index===1));",
-    " assert.ok(events.some(e=>e.msg_id==='first'&&e.input_state===10&&e.content_raw.includes('fixture final text')));",
-    " assert.ok(events.some(e=>e.msg_id==='plus'&&e.input_state===10));",
+    " assert.equal(seen.length,1); assert.ok(seen[0].some(arg=>arg.includes('model_reasoning_effort')&&arg.includes('high')));",
+    " assert.ok(events.some(e=>e.msg_id==='first'&&JSON.stringify(e).includes('Codex 已开始处理')));",
+    " assert.ok(events.some(e=>e.msg_id==='plus'&&JSON.stringify(e).includes('没有可追加')));",
     " await send('usage','查用量'); assert.ok(events.some(e=>JSON.stringify(e).includes('输入 11')));",
     "}else{",
     " const incoming=(id,owner,url)=>onChatMessage(bots[0],{id,author:{user_openid:owner},attachments:[{url,filename:'fixture.txt'}]});",
