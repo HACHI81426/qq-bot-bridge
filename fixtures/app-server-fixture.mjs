@@ -14,7 +14,13 @@ const answer = (id, result) => send({ id, result });
 const trace = (method, ids = {}) => {
   if (process.argv[2]) appendFileSync(process.argv[2], JSON.stringify({ method, ...ids, at: Date.now() }) + '\n');
 };
-let submitted = false, steered = false;
+let submitted = false, steered = false, simple = false;
+function commentary(id, text) {
+  const item = { id, type: 'agentMessage', phase: 'commentary', text };
+  note('item/started', { threadId, turnId, item });
+  note('item/agentMessage/delta', { threadId, turnId, itemId: id, delta: '未完成的播报' });
+  for (let i = 0; i < 2; i++) note('item/completed', { threadId, turnId, item });
+}
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
   switch (method) {
@@ -44,6 +50,21 @@ for await (const line of createInterface({ input: process.stdin })) {
         note('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
         break;
       }
+      simple = params.input[0].text.includes('NARRATION_FIXTURE');
+      if (simple) {
+        answer(id, { turn: { id: turnId, status: 'inProgress' } });
+        commentary('description', '首条精简播报<qqfile>隐藏路径</qqfile>。');
+        note('item/completed', { threadId, turnId,
+          item: { id: 'command', type: 'commandExecution', aggregatedOutput: '隐藏工具输出' } });
+        note('item/agentMessage/delta', { threadId, turnId, itemId, delta: '未完成的正文' });
+        if (params.input[0].text.includes('FINISH_WITHOUT_STEER')) {
+          setTimeout(() => {
+            note('item/completed', { threadId, turnId, item: { id: itemId, type: 'agentMessage', text: '单独完成正文。' } });
+            note('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
+          }, 1100);
+        }
+        break;
+      }
       note('turn/started', { threadId, turn: { id: turnId, status: 'inProgress' } });
       note('item/agentMessage/delta', { threadId, turnId, itemId, delta: first });
       answer(id, { turn: { id: turnId, status: 'inProgress' } });
@@ -66,6 +87,17 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       assert.equal(steered, false);
       steered = true;
+      if (simple) {
+        answer(id, { turnId });
+        setTimeout(() => {
+          commentary('follow-up-description', '追问后的精简播报。');
+          note('thread/tokenUsage/updated', { threadId, turnId,
+            tokenUsage: { last: { inputTokens: 19, cachedInputTokens: 4, outputTokens: 7 } } });
+          note('item/completed', { threadId, turnId, item: { id: itemId, type: 'agentMessage', text: '完整正式答复。' } });
+          note('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
+        }, 150);
+        break;
+      }
       note('item/agentMessage/delta', { threadId, turnId, itemId, delta: next });
       answer(id, { turnId });
       setTimeout(() => {

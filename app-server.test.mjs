@@ -144,6 +144,9 @@ test('QQ gateway reconnect, quoted stream rotation, ordered remainder, and steer
       emit(firstSocket, 'stale', '过期连接');
       emit(replacement, 'original', '重复事件');
       emit(replacement, 'foreign', '冒用追加', 'other');
+      replacement.receive(0, { t: 'GROUP_AT_MESSAGE_CREATE', s: ++seq, d: {
+        id: 'group-at', group_openid: 'fixture-group', content: '群聊任务', author: { member_openid: 'owner' }
+      } });
       emit(sockets[1], 'isolated', '追加 另一个机器人', 'other');
       await until(() => failedPart);
       emit(replacement, 'reject', '拒绝');
@@ -170,7 +173,7 @@ test('QQ gateway reconnect, quoted stream rotation, ordered remainder, and steer
       assert.ok(steers.every(e => e.turnId === starts[0].turnId && e.threadId === starts[0].threadId));
       assert.ok(starts[0].at <= partial.at && partial.at < rotated.at && rotated.at < second.at && second.at < finish.at);
       assert.ok(replies.some(r => r.msg_id === 'isolated' && JSON.stringify(r).includes('没有可追加')));
-      assert.equal(replies.some(r => ['foreign', 'stale', 'untrusted-reference'].includes(r.msg_id)), false);
+      assert.equal(replies.some(r => ['foreign', 'group-at', 'stale', 'untrusted-reference'].includes(r.msg_id)), false);
       assert.equal(JSON.stringify(replies).includes('must never appear'), false);
       const delivered = replies.filter(r => !r.failed).map(r => r.content_raw || r.markdown?.content || r.content || '').join('');
       assert.equal(delivered.split('第一段').length - 1, 1);
@@ -179,4 +182,71 @@ test('QQ gateway reconnect, quoted stream rotation, ordered remainder, and steer
         [partial.at, rotated.at, second.at, finish.at].map(at => at - starts[0].at).join(', '));
     } finally { abort.abort(); globalThis.fetch = prior; }
   } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('QQ simple progress selects per bot, rotates on ordinary steer, and delivers a separate final reply', async () => {
+  const dir = await mkdtemp(join(root, 'offline-narration-'));
+  const trace = join(dir, 'trace.jsonl');
+  const prior = globalThis.fetch;
+  try {
+    for (const name of ['bridge.mjs', 'dot-local.mjs', 'public-access.mjs', 'app-server.mjs',
+      'live-qq.mjs', 'usage-tools.mjs', 'qq-models.mjs', 'panel.html']) await copyFile(join(root, name), join(dir, name));
+    const app = { accountId: 'demo', appId: 'fixture-app', clientSecret: 'fixture-only', adminOpenid: 'owner' };
+    await writeFile(join(dir, '.env'), [
+      'QQBOTS_JSON=' + JSON.stringify([{ ...app, qqNarration: true },
+        { ...app, accountId: 'off', appId: 'fixture-second', qqNarration: false }]),
+      'ALLOWED_OPENIDS=owner', 'CODEX_ENABLED=1', 'QQ_APP_SERVER=1', 'QQ_PROGRESS=1',
+      'QQ_NARRATION=0', 'QQ_STREAM=0', 'CODEX_TIMEOUT_MS=10000'
+    ].join('\n'));
+    const bridge = await import(pathToFileURL(join(dir, 'bridge.mjs')).href);
+    const [bot, off] = bridge.bots;
+    bridge.useOfflineCodex((_, __, options) => spawn(process.execPath, [fixture, trace], options));
+    const wire = [];
+    let streamCount = 0;
+    globalThis.fetch = async (url, options) => {
+      if (url.endsWith('/getAppAccessToken')) return Response.json({ access_token: 'fixture', expires_in: 7200 });
+      assert.match(url, /^https:\/\/api\.bot\.qq\.com\/v2\/users\/owner\//);
+      const packet = JSON.parse(options.body);
+      wire.push(packet);
+      if (packet.msg_id === 'failed' && packet.index === 1) return Response.json({}, { status: 400 });
+      return Response.json({ id: packet.index === 0 ? 'stream-' + ++streamCount : 'fixture-reply' });
+    };
+    const send = (target, id, content, fields = {}) => bridge.onChatMessage(target,
+      { id, content, author: { user_openid: 'owner' }, ...fields });
+    await send(bot, 'group', 'GROUP_FIXTURE', { group_openid: 'group-fixture' });
+    assert.equal(wire.length, 0);
+    const task = send(bot, 'original', 'NARRATION_FIXTURE');
+    for (let i = 0; i < 240 && !wire.some(r => r.content_raw?.includes('首条精简播报')); i++) await sleep(10);
+    assert.ok(wire.some(r => r.msg_id === 'original' && r.index === 1 && r.content_raw?.includes('首条精简播报。')));
+    await send(bot, 'followup', '普通追问');
+    await task;
+    const second = wire.filter(r => r.msg_id === 'followup');
+    assert.deepEqual(second.map(r => r.index), [0, 1, 2]);
+    assert.equal(second[0].content_raw, '梳理当前问题');
+    assert.match(second[1].content_raw, /追问后的精简播报/);
+    assert.equal(second[2].input_state, 10);
+    const initialClose = wire.findIndex(r => r.msg_id === 'original' && r.input_state === 10);
+    const final = wire.findIndex(r => r.markdown?.content === '完整正式答复。');
+    assert.ok(initialClose > 0 && initialClose < wire.indexOf(second[0]) && wire.indexOf(second[2]) < final);
+    assert.equal(wire[final].msg_id, 'original');
+    const raw = JSON.stringify(wire);
+    assert.doesNotMatch(raw, /未完成的播报|未完成的正文|隐藏工具输出|隐藏路径|Codex 已开始处理/);
+    assert.equal(raw.split('首条精简播报').length, 2);
+    assert.equal(raw.split('完整正式答复').length, 2);
+    const events = (await readFile(trace, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(events.length, 2);
+    assert.deepEqual(events.map(e => e.method), ['turn/start', 'turn/steer']);
+    assert.equal(events[0].turnId, events[1].turnId);
+    assert.equal(events[0].threadId, events[1].threadId);
+
+    await send(bot, 'failed', 'NARRATION_FIXTURE FINISH_WITHOUT_STEER');
+    assert.ok(wire.some(r => r.msg_id === 'failed' && r.index === 1));
+    assert.ok(wire.some(r => r.msg_id === 'failed' && r.markdown?.content === '单独完成正文。'));
+    await send(off, 'off', 'NARRATION_FIXTURE FINISH_WITHOUT_STEER');
+    assert.equal(wire.some(r => r.msg_id === 'off' && r.index !== undefined), false);
+    assert.ok(wire.some(r => r.msg_id === 'off' && r.markdown?.content === '单独完成正文。'));
+  } finally {
+    globalThis.fetch = prior;
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+  }
 });

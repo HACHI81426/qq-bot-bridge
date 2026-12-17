@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { alias, authenticated, secretOk } from './public-access.mjs';
 
 function reply(res, status, body) {
@@ -28,7 +28,7 @@ export function createDotLocal({ enabled, keys, workspaces, timeoutMs = 120_000,
         entry.workspaces.some(name => !alias(name) || !Object.hasOwn(workspaces, name))) throw Error('Dot principal');
     tokens.add(entry.token.toLowerCase());
   }
-  const jobs = new Map(), locked = new Set(), sessions = new Map();
+  const jobs = new Map(), locked = new Set(), sessions = new Map(), requests = new Map();
 
   return async (req, res, pathname) => {
     const owner = Object.keys(keys).find(name => authenticated(req, keys[name].token));
@@ -38,6 +38,15 @@ export function createDotLocal({ enabled, keys, workspaces, timeoutMs = 120_000,
       try { data = await json(req); } catch { if (!res.destroyed) reply(res, 400, {}); return; }
       if (!data || !alias(data.workspace) || !keys[owner].workspaces.includes(data.workspace) ||
           !alias(data.topic) || typeof data.text !== 'string' || !data.text.trim() || data.text.length > 8000) return reply(res, 400, {});
+      if (data.requestId !== undefined && !alias(data.requestId)) return reply(res, 400, {});
+      const requestKey = data.requestId === undefined ? null : JSON.stringify([owner, data.requestId]);
+      const signature = requestKey && createHash('sha256')
+        .update(JSON.stringify([data.workspace, data.topic, data.text])).digest('hex');
+      const prior = requestKey && requests.get(requestKey);
+      if (prior) {
+        if (prior.signature !== signature) return reply(res, 409, { error: 'request_id_conflict' });
+        return reply(res, 200, jobs.get(prior.id).job);
+      }
       const key = JSON.stringify([owner, data.workspace, data.topic]);
       if (locked.has(key) || locked.size >= 2 || (!sessions.has(key) && sessions.size >= 256)) return reply(res, 409, { error: 'busy' });
       const id = randomUUID();
@@ -45,7 +54,8 @@ export function createDotLocal({ enabled, keys, workspaces, timeoutMs = 120_000,
       const timer = setTimeout(() => abort.abort('timeout'), timeoutMs);
       const job = { id, state: 'running' };
       if (!sessions.has(key)) sessions.set(key, null);
-      jobs.set(id, { job, owner, abort });
+      jobs.set(id, { job, owner, abort, requestKey });
+      if (requestKey) requests.set(requestKey, { id, signature });
       locked.add(key);
       reply(res, 202, job);
       void (async () => {
@@ -54,6 +64,7 @@ export function createDotLocal({ enabled, keys, workspaces, timeoutMs = 120_000,
           if (!abort.signal.aborted) {
             if (result.thread) sessions.set(key, result.thread);
             job.reply = result.out;
+            if (result.usage) job.usage = result.usage;
             job.state = 'succeeded';
           }
         } catch { if (!abort.signal.aborted) job.state = 'failed'; }
@@ -63,7 +74,11 @@ export function createDotLocal({ enabled, keys, workspaces, timeoutMs = 120_000,
           locked.delete(key);
           if (jobs.size > 128) {
             const finished = [...jobs].find(([, entry]) => entry.job.state !== 'running');
-            if (finished) jobs.delete(finished[0]);
+            if (finished) {
+              const [finishedId, entry] = finished;
+              jobs.delete(finishedId);
+              if (entry.requestKey) requests.delete(entry.requestKey);
+            }
           }
         }
       })();

@@ -98,6 +98,7 @@ export async function appServerTurn(options) {
   let completed, rejectTurn, usage = null, outputSize = 0;
   const items = new Map();
   const commentaryItems = new Set();
+  const completedCommentary = new Set();
   const early = [];
   const finished = new Promise((resolve, reject) => { completed = resolve; rejectTurn = reject; });
   void finished.catch(() => {});
@@ -124,6 +125,9 @@ export async function appServerTurn(options) {
     } else if (method === 'item/completed' && params.item?.type === 'agentMessage' &&
       identifier(params.item.id) && typeof params.item.text === 'string') {
       if (params.item.phase === 'commentary' || commentaryItems.has(params.item.id)) {
+        if (completedCommentary.has(params.item.id)) return;
+        completedCommentary.add(params.item.id);
+        commentaryItems.add(params.item.id);
         items.delete(params.item.id);
         options.onCommentary?.(params.item.text.slice(0, 1000));
       } else items.set(params.item.id, params.item.text.slice(0, 12000));

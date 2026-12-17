@@ -54,7 +54,8 @@ let bots = [];
 try {
   const arr = JSON.parse(env.QQBOTS_JSON || '[]');
   bots = arr.filter(b => b && b.appId && b.clientSecret)
-    .map(b => ({ id: b.accountId || b.appId, name: b.name || b.accountId || b.appId, appId: b.appId, clientSecret: b.clientSecret, projectDir: b.workDir || null, adminOpenid: b.adminOpenid || '' }));
+    .map(b => ({ id: b.accountId || b.appId, name: b.name || b.accountId || b.appId, appId: b.appId, clientSecret: b.clientSecret, projectDir: b.workDir || null, adminOpenid: b.adminOpenid || '',
+      qqNarration: typeof b.qqNarration === 'boolean' ? b.qqNarration : undefined }));
 } catch (e) { console.log('QQBOTS_JSON parse error'); }
 if (!bots.length && env.QQBOT_APP_ID && env.QQBOT_CLIENT_SECRET) {
   bots = [{ id: 'default', appId: env.QQBOT_APP_ID, clientSecret: env.QQBOT_CLIENT_SECRET }];
@@ -1572,13 +1573,13 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
     return id ? (index, chunk, final) => streamChunk(bot, chan.target, id, index,
       (index === 1 && chunk ? '\n\n' : '') + chunk, final, quoteId, quoteSeq) : null;
   };
-  const commentaryMode = env.QQ_NARRATION === '1';
+  const commentaryMode = bot.qqNarration ?? (env.QQ_NARRATION === '1');
   const streamEnabled = (cfg.qqStream || commentaryMode) && appServer && msgId;
-  const firstStream = streamEnabled ? await openReplyStream(msgId, msgSeq, '⏳ 正在处理…') : null;
+  const firstStream = streamEnabled ? await openReplyStream(msgId, msgSeq, commentaryMode ? '梳理当前问题' : '⏳ 正在处理…') : null;
   const live = streamEnabled ? pacedQQ({ send: firstStream }) : null;
-  let narrations = '';
+  let hasCommentary = false;
   if (firstStream) usedSeq++;
-  const closeStream = async tail => live?.abort(tail) || false;
+  const closeStream = async tail => live?.abort(commentaryMode ? '' : tail) || false;
   // 单聊用"正在输入"状态做存活提示：不产生聊天记录，且把额度让给正文（最多用 2 个提示位）
   const useTyping = !firstStream && !!(notifyQQ && chan && chan.typing && msgId && cfg.pingStyle !== 'text');
   const progressPing = () => {
@@ -1614,20 +1615,21 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
         route: menuForQQ.allowed(st.topics[topicId]?.modelRoute), appServer,
         onDelta: delta => { if (!commentaryMode) live?.push(delta); },
         onCommentary: text => {
-          if (!commentaryMode || !live || narrations.length >= 1400) return;
-          const line = (narrations ? '\n' : '') + text.trim();
-          narrations += line;
-          live.push(line);
+          const line = text.replace(/\r\n?/g, '\n').trim();
+          if (!commentaryMode || !live || !line) return;
+          live.push((hasCommentary ? '\n\n' : '') + line);
+          hasCommentary = true;
         },
         onReady: turn => {
           liveTurns.set(userKey, { ...turn, topicId, rotate: (quoteId, quoteSeq) =>
-            live?.rotate(() => openReplyStream(quoteId, quoteSeq, '收到追问，正在继续主任务…')) ?? false });
-          if (env.QQ_PROGRESS === '1' && usedSeq < replyLimit - 1) {
+            live?.rotate(() => openReplyStream(quoteId, quoteSeq,
+              commentaryMode ? '梳理当前问题' : '收到追问，正在继续主任务…'), commentaryMode) ?? false });
+          if (!commentaryMode && env.QQ_PROGRESS === '1' && usedSeq < replyLimit - 1) {
             void sendSlot('Codex 已开始处理。').catch(() => {});
           }
         },
         onProgress: () => {
-        if (env.QQ_PROGRESS !== '1' || !notifyQQ || !chan) return;
+        if (commentaryMode || env.QQ_PROGRESS !== '1' || !notifyQQ || !chan) return;
         if (usedSeq < replyLimit - 1) {
           void sendSlot('Codex 已开始处理。').catch(() => {});
         }
@@ -1659,7 +1661,7 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
     if (notifyQQ && chan) {
       let fallbackText = replyText;
       if (live) {
-        if (commentaryMode) await live.finish(narrations);
+        if (commentaryMode) await live.finishProgress();
         else fallbackText = await live.finish(replyText);
       }
       if (fallbackText) {
@@ -1697,7 +1699,7 @@ async function processBotText(bot, prompt, displayText, { chan = null, msgId = n
     if (notifyQQ && chan) {
       // 报错也走收尾气泡，避免留下一个永远转圈的"正在处理…"
       const closed = await closeStream(errText);
-      if (!closed) await sendSlot(errText, { markdown: true });
+      if (commentaryMode || !closed) await sendSlot(errText, { markdown: true });
     }
     pushChat(bot, topicId, { role: 'codex', text: errText });
     broadcast({ type: 'chat', bot: bot.id, topic: topicId, entry: chatLogs.get(bot.id + ':' + topicId).slice(-1)[0] });
@@ -1731,7 +1733,7 @@ const PANEL_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-        <title>QQ Bot Bridge v1.2.0-rc.3</title>
+        <title>QQ Bot Bridge v1.2.0-rc.4</title>
 <style>
 body{font-family:system-ui,"Microsoft YaHei",sans-serif;margin:0;background:#f5f6f8;color:#222}
 header{display:flex;align-items:center;gap:12px;padding:10px 14px;background:#fff;border-bottom:1px solid #e3e5e8}
@@ -1758,7 +1760,7 @@ button.ghost{background:#fff;color:#1f6feb;border:1px solid #1f6feb}
 </head>
 <body>
 <header>
-        <h1>QQ Bot Bridge v1.2.0-rc.3</h1>
+        <h1>QQ Bot Bridge v1.2.0-rc.4</h1>
   <div id="bots"></div>
   <button class="ghost" id="icloud" title="在资源管理器中打开 iCloud Codex 文件夹">打开 iCloud 文件夹</button>
 </header>
@@ -2287,9 +2289,8 @@ async function handleWsMessage(bot, msg, ws, policy) {
         bot.online = true;
         bot.reconnectDelay = policy.initialDelay;
         broadcastStatus(bot);
-      } else if (msg.t === 'C2C_MESSAGE_CREATE' || msg.t === 'GROUP_AT_MESSAGE_CREATE') {
-        // 带上 msg_id：流式 / 引用 / 撤回排查都要它（2026-09-25 加）
-        if (bot.online && msg.t === 'C2C_MESSAGE_CREATE' && msg.d) {
+      } else if (msg.t === 'C2C_MESSAGE_CREATE') {
+        if (bot.online && msg.d) {
           await onChatMessage(bot, msg.d).catch(() => log('QQ message handler failed'));
         }
       } else {

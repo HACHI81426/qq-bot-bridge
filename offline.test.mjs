@@ -108,6 +108,68 @@ test('local Dot authorization, owner isolation, queue limits, cancellation and t
   assert.deepEqual(pending.map(item => item.info.owner), ['a', 'b']);
 });
 
+
+test('Dot CLI dispatch, status and usage use the same restricted jobs and scoped retries', async t => {
+  const dir = await temp(t);
+  const file = join(dir, 'task.txt');
+  await writeFile(file, '\uFEFFfixture task');
+  const one = 'a'.repeat(64), two = 'b'.repeat(64);
+  const runs = [];
+  const dot = createDotLocal({
+    enabled: true, keys: { a: { token: one, workspaces: ['fixture'] }, b: { token: two, workspaces: ['fixture'] } },
+    workspaces: { fixture: 'fixture' },
+    run: info => new Promise(resolve => runs.push({ ...info, resolve })),
+  });
+  const server = createServer((req, res) => {
+    if (!localRequest(req, server.address().port)) { res.writeHead(403); res.end(); return; }
+    void dot(req, res, req.url);
+  }).listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    for (const run of runs) run.resolve({});
+    await new Promise(resolve => server.close(resolve));
+  });
+
+  const port = String(server.address().port);
+  async function cli(token, args) {
+    const proc = spawn(process.execPath, [join(root, 'dot-cli.mjs'), ...args], {
+      cwd: dir, env: { ...process.env, DOT_TOKEN: token, DOT_BRIDGE_PORT: port }, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '', stderr = '';
+    proc.stdout.setEncoding('utf8').on('data', data => { stdout += data; });
+    proc.stderr.setEncoding('utf8').on('data', data => { stderr += data; });
+    const [code] = await once(proc, 'close');
+    return { code, data: stdout ? JSON.parse(stdout) : null, stderr };
+  }
+  const dispatch = ['dispatch', '--port', port, '--project', 'fixture', '--request-id', 'request-one', '--message-file', file];
+  const started = await cli(one, dispatch);
+  assert.equal(started.code, 0, started.stderr);
+  assert.equal(started.data.httpStatus, 202);
+  const id = started.data.id;
+  const retry = await cli(one, dispatch);
+  assert.deepEqual(retry.data, { httpStatus: 200, id, state: 'running' });
+  const query = ['usage', '--id', id, '--port', port];
+  assert.equal((await cli(one, query)).data.usageStatus, 'pending');
+  assert.equal((await cli(two, query)).data.httpStatus, 404);
+  const unsupported = await cli(one, [...dispatch, '--model', 'unsupported']);
+  assert.equal(unsupported.code, 1);
+  assert.equal(runs.length, 1);
+  assert.equal(runs[0].text, 'fixture task');
+  const usage = tokenUsage({ input_tokens: 11, output_tokens: 7 });
+  runs[0].resolve({ out: 'fixture output', usage });
+  const status = await cli(one, ['status', '--id', id, '--port', port]);
+  assert.deepEqual(status.data, { httpStatus: 200, id, state: 'succeeded', reply: 'fixture output', usage });
+  assert.deepEqual((await cli(one, query)).data, { httpStatus: 200, id, state: 'succeeded', usage, usageStatus: 'available' });
+  await writeFile(file, 'different task');
+  assert.deepEqual((await cli(one, dispatch)).data, { httpStatus: 409, error: 'request_id_conflict' });
+  const other = (await cli(two, dispatch)).data;
+  assert.equal(other.httpStatus, 202);
+  assert.notEqual(other.id, id);
+  runs[1].resolve({ out: 'fixture without token data' });
+  assert.equal((await cli(two, ['usage', other.id])).data.usageStatus, 'unavailable');
+  assert.equal(runs.length, 2);
+});
+
 test('actual versus unknown token data, estimated cost, quota snapshot and balance errors', async t => {
   const dir = await temp(t);
   const file = join(dir, 'sample.jsonl');

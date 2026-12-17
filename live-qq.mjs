@@ -56,6 +56,13 @@ export function pacedQQ({ send, interval = 850, chunkSize = 420, cap = 1700 }) {
       else { pending = chunk + pending; send = null; }
     }).finally(() => { working = null; schedule(); });
   }
+  async function drainProgress() {
+    await working;
+    while (send && pending) {
+      pump();
+      await working;
+    }
+  }
   return {
     push(delta) {
       if (closing) return;
@@ -65,12 +72,13 @@ export function pacedQQ({ send, interval = 850, chunkSize = 420, cap = 1700 }) {
       if (remaining > 0) pending += safeSlice(part, remaining);
       schedule();
     },
-    async rotate(open) {
+    async rotate(open, drain = false) {
       if (closing || rotating) return false;
       rotating = true;
       clearTimeout(timer);
       timer = null;
-      await working;
+      if (drain) await drainProgress();
+      else await working;
       if (send) await transmit('', true);
       send = await open().catch(() => null);
       index = 0;
@@ -78,6 +86,12 @@ export function pacedQQ({ send, interval = 850, chunkSize = 420, cap = 1700 }) {
       rotating = false;
       schedule();
       return Boolean(send);
+    },
+    async finishProgress() {
+      closing = true;
+      clearTimeout(timer);
+      await drainProgress();
+      await transmit('', true);
     },
     async abort(status) {
       closing = true;

@@ -1,4 +1,4 @@
-QQ Bot Bridge 1.2.0-rc.3
+QQ Bot Bridge 1.2.0-rc.4
 ========================
 
 以公开 1.1.0 为基础的 QQ 私聊过渡版。需要 Node.js 24 或更新版本。
@@ -17,8 +17,8 @@ QQ Bot Bridge 1.2.0-rc.3
 - 保留旧的话题、收件箱模式、直连、清空并直连、停止等入口。保留静态型 commands.json 快捷回复，命令项使用 reply 字段。旧脚本执行入口未开放。
 - 当前安装目录保存授权身份及话题线程映射。同一安装目录、同一身份重启后续聊。旧版共用线程缺少可信历史归属，因此不自动迁移。
 - QQ_MODELS_JSON 列出模型 ID 与其支持的 efforts。发「选模」，然后分别回复模型编号和档位编号。也可发「选模 1 2」。选单十分钟有效，选定后持久化为新话题路由。
-- QQ_APP_SERVER=1 为授权 QQ 私聊启用本机 stdio app-server。QQ_STREAM=1 启用按约 850 毫秒节流的 assistant delta。QQ_NARRATION=1 优先选择简化 commentary 进度，最终正文走普通回复。QQ_PROGRESS=1 播报已开始处理。默认均关闭。
-- 同一私聊、同一话题执行期间，直接发送普通后续文本即可追加。仍接收上一候选的「追加 内容」写法。服务明确确认原回合后，封闭原流并用追问的消息 ID 开新泡，继续未送达内容。引用字段不用于授权或选择回合。旧流失效会释放，成功追加时可按新引用开流，最终普通过渡仅补已确认正文之后的内容。
+- QQ_APP_SERVER=1 为授权 QQ 私聊启用本机 stdio app-server。QQ_NARRATION=1 为所有机器人启用精简进度。可在 QQBOTS_JSON 的单项中设 "qqNarration":true 或 false 覆盖全局值。精简档优先于 QQ_STREAM 和 QQ_PROGRESS，在关联原消息的进度泡中展示固定开场和完成的 commentary，最后发普通正文。与 app-server 一起启用时，确认同回合追问后关闭旧泡并以追问消息 ID 开新泡。停用精简档时可用 QQ_STREAM=1 打开实时正文分片，QQ_PROGRESS=1 打开开始提示。默认均关闭。配置修改后重启生效。
+- 同一私聊、同一话题执行期间，直接发送普通后续文本即可追加。仍接收上一候选的「追加 内容」写法。服务明确确认原回合后，封闭原流并用追问的消息 ID 开新泡，继续未送达内容。引用字段不用于授权或选择回合。旧流失效会释放，成功追加时可按新引用开流，实时正文档最终用普通消息补已确认前缀之后的内容。
 - 回合未就绪或服务器明确拒绝时，普通后续文本会排队在同话题继续。超时或确认 ID 不一致时显示未确认，避免自动重复执行。QQ 网关与发送 API 独立，断开重连会重新 IDENTIFY，进程仍在时保留原模型回合和流进度。没有手机端恢复命令或跨进程续接旧流。停用 QQ_APP_SERVER 时使用 CLI exec。
 - QQ_ATTACHMENTS=1 启用附件。下载限制腾讯资源域、大小及数量。文件回传限授权操作者专属 public-files/<机器人别名>/<身份哈希> 下允许的普通文件，拒绝跨目录、符号链接、硬链接及未知类型。受 QQ 被动回复额度限制，至多回传两件。
 - 本机面板可查看和继续授权操作者话题。群聊、跨身份共享、主动推送、广播、任意路径回传及看门狗未开放。QQ 菜单维护工具保留，需由本机操作人显式启用。
@@ -28,7 +28,15 @@ Dot 本机派单
 
 默认关闭。启用时设置 DOT_ENABLED=1、DOT_WORKSPACES（逗号分隔别名）与 DOT_KEYS_JSON（各身份包含独立的 64 位十六进制 token 与 workspaces 别名数组）。Dot 与面板使用不同令牌。工作目录固定为 public-workspaces/dot/<身份>/<工作区别名>，各身份在 public-codex/dot/<身份> 配置独立登录。
 
-POST /api/dot/jobs 接收 workspace、topic、text。GET /api/dot/jobs/<id> 查询，DELETE 请求取消。Bearer 令牌仅用于回环接口。每个身份、工作区及话题组合互斥，Dot 全局最多两单。取消和超时等子进程退出后释放占用。任务及 Dot 线程映射保留在进程内。dot-cli.mjs 提供 submit、status、cancel，使用 DOT_TOKEN 或 DOT_TOKEN_FILE，正文从标准输入读取。生产 Dot CLI 的旧任务接口与参数没有迁移。
+POST /api/dot/jobs 接收 workspace、topic、text 和可选 requestId。GET /api/dot/jobs/<id> 查询，DELETE 请求取消。Bearer 令牌仅用于回环接口。每个身份、工作区及话题组合互斥，Dot 全局最多两单。取消和超时等子进程退出后释放占用。任务、重试键及线程映射在进程内；已完成任务超过保留量时会淘汰，重启后验证旧请求结果需要人工记录。
+
+需要本机候选专用 DOT_TOKEN 或 DOT_TOKEN_FILE。使用以下命令（示例端口 27894，需与候选 PANEL_PORT 一致）::
+
+   node dot-cli.mjs dispatch --port 27894 --project demo --request-id sample-1 --topic demo-topic --message-file task.txt
+   node dot-cli.mjs status --port 27894 --id JOB_ID
+   node dot-cli.mjs usage --port 27894 --id JOB_ID
+
+省略 --topic 时用 request-id 作为新话题别名。相同身份用同 request-id、工作区、话题及正文重试会返回已保留的任务；改变其中任一任务字段会得到 409。usage 只显示该任务已报告的实际 token，数据未报告时为 unavailable。使用标准输入的 submit 与位置参数 status、usage、cancel 可通过 DOT_BRIDGE_PORT 指定端口。旧 /api/dot/v1 协议、默认生产项目、模型和思考深度覆盖、跨项目访问、线程检索及 steer 仍不可用。
 
 用量和余额
 ----------
