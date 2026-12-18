@@ -5,7 +5,7 @@ import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { createServer } from 'node:http';
 import { alias, authenticated, localRequest, managedDir, ownerDirectory, outboundFile, qqAssetUrl,
-  qqIdentity, qqOwner, secretOk, downloadBytes, codexEnvironment, codexPolicy } from './public-access.mjs';
+  qqIdentity, qqOwner, secretOk, downloadBytes, codexEnvironment, codexPolicy, weixinProfiles } from './public-access.mjs';
 import { createGroupChat } from './qq-group.mjs';
 import { createDotLocal } from './dot-local.mjs';
 import { qqModelMenu } from './qq-models.mjs';
@@ -55,11 +55,11 @@ let bots = [];
 try {
   const arr = JSON.parse(env.QQBOTS_JSON || '[]');
   bots = arr.filter(b => b && b.appId && b.clientSecret)
-    .map(b => ({ id: b.accountId || b.appId, name: b.name || b.accountId || b.appId, appId: b.appId, clientSecret: b.clientSecret, projectDir: b.workDir || null, adminOpenid: b.adminOpenid || '',
+    .map(b => ({ id: b.accountId || b.appId, name: (typeof b.name === 'string' && b.name.trim()) || '未命名', appId: b.appId, clientSecret: b.clientSecret, projectDir: b.workDir || null, adminOpenid: b.adminOpenid || '',
       qqNarration: typeof b.qqNarration === 'boolean' ? b.qqNarration : undefined }));
 } catch (e) { console.log('QQBOTS_JSON parse error'); }
 if (!bots.length && env.QQBOT_APP_ID && env.QQBOT_CLIENT_SECRET) {
-  bots = [{ id: 'default', appId: env.QQBOT_APP_ID, clientSecret: env.QQBOT_CLIENT_SECRET }];
+  bots = [{ id: 'default', name: env.QQBOT_NAME?.trim() || '未命名', appId: env.QQBOT_APP_ID, clientSecret: env.QQBOT_CLIENT_SECRET }];
 }
 const botIds = new Set();
 const appIds = new Set();
@@ -1023,7 +1023,7 @@ function botStatus(bot) {
 }
 
 // ---------- 机器人头像（电脑端面板显示用） ----------
-// 头像文件放 avatars\ 下，按 accountId 命名（main/second/third/fourth/fifth），
+// 自定义头像文件放 avatars\ 下，按 accountId 命名。
 // 找不到时回退到按显示名命名（改名后不必跟着改文件名）。QQ 端头像是平台上设的，与这里无关。
 const AVATAR_DIR = path.join(BRIDGE_DIR, 'avatars');
 const AVATAR_EXTS = ['.png', '.jpg', '.jpeg', '.webp', '.gif'];
@@ -1742,7 +1742,7 @@ const PANEL_HTML = `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-        <title>QQ Bot Bridge v1.2.0-rc.5</title>
+        <title>QQ Bot Bridge v1.2.0-rc.6</title>
 <style>
 body{font-family:system-ui,"Microsoft YaHei",sans-serif;margin:0;background:#f5f6f8;color:#222}
 header{display:flex;align-items:center;gap:12px;padding:10px 14px;background:#fff;border-bottom:1px solid #e3e5e8}
@@ -1769,7 +1769,7 @@ button.ghost{background:#fff;color:#1f6feb;border:1px solid #1f6feb}
 </head>
 <body>
 <header>
-        <h1>QQ Bot Bridge v1.2.0-rc.5</h1>
+        <h1>QQ Bot Bridge v1.2.0-rc.6</h1>
   <div id="bots"></div>
   <button class="ghost" id="icloud" title="在资源管理器中打开 iCloud Codex 文件夹">打开 iCloud 文件夹</button>
 </header>
@@ -1790,7 +1790,11 @@ async function loadBots(){
     const el = document.createElement('div');
     el.className = 'tab'; el.dataset.id = b.id;
     const cls = b.status === '在线' ? 'online' : b.status === '处理中' ? 'busy' : 'off';
-    el.innerHTML = b.name + '<span class="badge ' + cls + '">' + b.status + '</span>';
+    el.textContent = b.name;
+    const badge = document.createElement('span');
+    badge.className = 'badge ' + cls;
+    badge.textContent = b.status;
+    el.appendChild(badge);
     el.onclick = () => selectBot(b.id);
     $('#bots').appendChild(el);
   });
@@ -1876,7 +1880,7 @@ function startPanelServer() {
       void dot(req, res, p).catch(() => { if (!res.headersSent) res.writeHead(500); res.end(); });
       return;
     }
-    const enabled = ['/', '/api/bots', '/api/topics', '/api/topic', '/api/chat', '/api/send', '/api/avatar', '/events'];
+    const enabled = ['/', '/api/bots', '/api/weixin', '/api/topics', '/api/topic', '/api/chat', '/api/send', '/api/avatar', '/events'];
     if (!enabled.includes(p)) { res.writeHead(404); res.end(); return; }
     if (p !== '/api/bots') {
       if (!panelEnabled) { res.writeHead(403); res.end('Local panel token required'); return; }
@@ -1906,6 +1910,9 @@ function startPanelServer() {
           id: b.id, name: b.name, status: botStatus(b),
           avatar: avatarFile(b) ? '/api/avatar?bot=' + encodeURIComponent(b.id) : null,
         }))));
+      } else if (req.method === 'GET' && p === '/api/weixin') {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(weixinProfiles(BRIDGE_DIR)));
       } else if (req.method === 'GET' && p === '/api/avatar') {
         const bot = cfg.bots.find(b => b.id === url.searchParams.get('bot'));
         const file = bot ? avatarFile(bot) : null;

@@ -1,5 +1,5 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { constants, lstatSync, mkdirSync, openSync, closeSync, fstatSync, readFileSync, realpathSync } from 'node:fs';
+import { constants, existsSync, readdirSync, lstatSync, mkdirSync, openSync, closeSync, fstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
 export const alias = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(value);
@@ -101,3 +101,25 @@ export function codexEnvironment(home) {
 export const codexPolicy = ['--ask-for-approval', 'never', '-c', 'sandbox_mode="read-only"',
   '-c', 'features.shell_tool=false', '-c', 'features.apps=false', '-c', 'features.plugins=false',
   '-c', 'web_search="disabled"'];
+
+export const validWeixinAccount = value => alias(value) && value === value.toLowerCase() &&
+  !/^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])$/.test(value);
+export const weixinDisplayName = value => typeof value === 'string' && value.trim().length > 0 &&
+  value.trim().length <= 60 && !/[\x00-\x1f\x7f]/.test(value) ? value.trim() : '';
+
+export function weixinProfiles(base) {
+  const dir = path.join(base, 'data', 'weixin');
+  if (!existsSync(dir)) return [];
+  const stateRoot = managedDir(base, 'data', 'weixin');
+  return readdirSync(stateRoot, { withFileTypes: true }).filter(entry => entry.isDirectory() && validWeixinAccount(entry.name))
+    .flatMap(entry => {
+      try {
+        const accountDir = managedDir(stateRoot, entry.name);
+        const file = path.join(accountDir, 'profile.json');
+        const stat = lstatSync(file);
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > 1024) return [];
+        const name = weixinDisplayName(JSON.parse(readFileSync(file, 'utf8')).name);
+        return name && existsSync(path.join(accountDir, 'binding.json')) ? [{ name }] : [];
+      } catch { return []; }
+    });
+}

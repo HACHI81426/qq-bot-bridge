@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>QQ Bot Bridge v1.2.0-rc.5</title>
+<title>QQ Bot Bridge v1.2.0-rc.6</title>
 <style>
 :root{
   --g1:#8ecdfc; --g2:#a89cf8; --g3:#e4b1f5; --g4:#ffa8cf; --g5:#8fe0da;
@@ -171,17 +171,28 @@ h1{font-size:15px;margin:0;font-weight:600;text-shadow:0 1px 2px rgba(255,255,25
 #stopBtn{height:38px;padding:0 12px;border:1px solid var(--border);border-radius:19px;background:var(--surface);color:var(--text);cursor:pointer;font-size:12px;-webkit-backdrop-filter:blur(12px);backdrop-filter:blur(12px)}
 #toast{position:fixed;bottom:76px;left:50%;transform:translateX(-50%);background:rgba(28,28,34,.88);color:#fff;padding:8px 14px;border-radius:10px;font-size:12px;opacity:0;pointer-events:none;transition:opacity .3s;z-index:99;max-width:80%}
 #empty{color:var(--muted);text-align:center;margin-top:40px}
+#channels{display:flex;flex-wrap:wrap;align-items:baseline;gap:8px 16px;padding:8px 14px}
+#channels summary{cursor:pointer}
+#channels p{margin:6px 0}
+#wechatNames:empty{display:none}
+#wechatNames span{display:inline-block;margin-right:12px}
+#layout[hidden]{display:none}
 </style>
 </head>
 <body>
 <header>
-<div class="row"><h1>QQ Bot Bridge v1.2.0-rc.5</h1><div id="bots"></div></div>
+<div class="row"><h1>QQ Bot Bridge v1.2.0-rc.6</h1><div id="bots"></div></div>
   <div class="toolbar">
     <button class="mode-btn" id="mode" title="浅色/深色">◐</button>
     <div class="dots" id="tints"></div>
   </div>
 </header>
-<main id="layout">
+<section id="channels" aria-label="渠道配置">
+  <details><summary>添加 QQ</summary><p>在本机配置 QQ 应用和显示名，保存后重启桥接。</p></details>
+  <div id="wechatNames" aria-label="微信账号"></div>
+  <details><summary>添加微信</summary><p>由本机 Agent 执行本人绑定，生成二维码供你用微信扫码。</p></details>
+</section>
+<main id="layout" hidden>
   <aside id="side">
     <div class="sideBtns">
       <button id="newTopic" title="新建聊天">＋ 新建</button>
@@ -245,7 +256,18 @@ async function loadBots(){
     el.onclick = () => selectBot(b.id);
     $('#bots').appendChild(el);
   });
+  $('#layout').hidden = state.bots.length === 0;
   if (!state.current && state.bots.length) selectBot(state.bots[0].id);
+}
+async function loadWechat(){
+  const response = await fetch('/api/weixin');
+  if (!response.ok) return;
+  const accounts = await response.json();
+  $('#wechatNames').replaceChildren(...accounts.map(account => {
+    const entry = document.createElement('span');
+    entry.textContent = '微信 · ' + account.name;
+    return entry;
+  }));
 }
 async function selectBot(id){
   state.current = id;
@@ -407,7 +429,7 @@ inputEl.addEventListener('input', autoResize);
 inputEl.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); $('#send').click(); }
 });
-applyTheme(); loadBots(); connectSSE();
+applyTheme(); loadBots(); loadWechat(); connectSSE();
 </script>
 </body>
 </html>

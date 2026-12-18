@@ -1,12 +1,12 @@
 {
   "name": "qq-bot-bridge",
-  "version": "1.2.0-rc.5",
+  "version": "1.2.0-rc.6",
   "private": true,
   "type": "module",
-  "description": "Bridge QQ official bots to a local Codex CLI",
+  "description": "Bridge official QQ bots and WeChat iLink to a local Codex CLI",
   "scripts": {
     "check": "node --check bridge.mjs",
-    "test": "node --test offline.test.mjs app-server.test.mjs qq-group.test.mjs"
+    "test": "node --test offline.test.mjs app-server.test.mjs qq-group.test.mjs weixin.test.mjs"
   },
   "engines": {
     "node": ">=24"

@@ -145,7 +145,7 @@ public static class QQBotTrayProgram
             notify.ContextMenuStrip = menu;
             notify.DoubleClick += delegate(object s, EventArgs e) { OpenPanel(panelUrl); };
 
-            notify.ShowBalloonTip(3000, "Codex QQ 桥接", "已启动，手机 QQ 可直接与我对话", ToolTipIcon.Info);
+            notify.ShowBalloonTip(3000, "Codex QQ 桥接", "已启动，可打开本机面板", ToolTipIcon.Info);
             Application.Run();
             notify.Dispose();
         }

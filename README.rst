@@ -1,13 +1,13 @@
-QQ Bot Bridge 1.2.0-rc.5
+QQ Bot Bridge 1.2.0-rc.6
 ========================
 
-以公开 1.1.0 为基础的 QQ 过渡版。需要 Node.js 24 或更新版本。
+以公开 1.1.0 为基础的 QQ 桥接过渡版，支持独立部署的微信 iLink 适配器。需要 Node.js 24 或更新版本。
 
 启动
 ----
 
 1. 解包到新目录，用 node bridge.mjs 或 start.bat 启动。默认仅监听 127.0.0.1:17890，返回空列表的托盘探测接口。
-2. 将 .env.example 复制为 .env，以本机文件权限限制读取。使用 QQBOTS_JSON 或原单机器人变量设置自有官方 QQ 应用。通过 ALLOWED_OPENIDS 与每个应用的 adminOpenid 联合指定唯一授权操作者。白名单仅一人时可省略 adminOpenid。设 QQ_ENABLED=1 后才连接。更换操作者请使用新的机器人别名，以免接管原有状态。
+2. 将 .env.example 复制为 .env，以本机文件权限限制读取。使用 QQBOTS_JSON 或原单机器人变量设置自有官方 QQ 应用。通过 ALLOWED_OPENIDS 与每个应用的 adminOpenid 联合指定唯一授权操作者。白名单仅一人时可省略 adminOpenid。设 QQ_ENABLED=1 后才连接。多账号的显示名由各项 name 指定，单账号用 QQBOT_NAME。更换操作者请使用新的机器人别名，以免接管原有状态。
 3. 设置 CODEX_ENABLED=1 后才运行模型。可用 CODEX_CLI_PATH 指定原生 Codex CLI。每个机器人在安装目录的 public-codex/qq/<机器人别名> 下使用专用登录与干净配置，保持第三方 MCP 等外部工具关闭。工作目录固定为 public-workspaces/qq/<机器人别名>。公开桥接启用只读沙箱，禁止审批，关闭 shell 工具、应用、插件及网页搜索。
 4. 使用独立的 64 位十六进制 PANEL_TOKEN 打开本机浏览器面板。认证用户名为 bridge，密码为该令牌。Windows 可用 qq-bot-tray.ps1 启动托盘，用 start-panel.ps1 打开面板。
 
@@ -26,7 +26,7 @@ QQ Bot Bridge 1.2.0-rc.5
 群内 @ 纯文本（默认关闭）
 ------------------------
 
-1.1.0 在相同的群与私聊网关意图位下接收 GROUP_AT_MESSAGE_CREATE，按发送者名单限制入口，并向 /v2/groups/{group_openid}/messages 被动回复。旧版群聊沿用机器人话题。rc.5 的群入口独立，只接受该事件的 group_openid、author.member_openid、id 和纯文本 content。两级名单以同一条配置绑定群和成员，接受后用原消息 id 与 msg_seq=1 发纯文本。
+1.1.0 在相同的群与私聊网关意图位下接收 GROUP_AT_MESSAGE_CREATE，按发送者名单限制入口，并向 /v2/groups/{group_openid}/messages 被动回复。旧版群聊沿用机器人话题。rc.5 起，群入口独立，只接受该事件的 group_openid、author.member_openid、id 和纯文本 content。两级名单以同一条配置绑定群和成员，接受后用原消息 id 与 msg_seq=1 发纯文本。
 
 启用需要 QQ_ENABLED=1、CODEX_ENABLED=1、QQ_GROUPS_ENABLED=1、QQ_GROUP_SSH（OpenSSH 客户端绝对路径）及 QQ_GROUPS_JSON。示例值::
 
@@ -62,9 +62,19 @@ POST /api/dot/jobs 接收 workspace、topic、text 和可选 requestId。GET /ap
 - node usage-tools.mjs tokens <JSONL文件> <线程ID> 只读取操作人指定的日志，匹配线程后输出观测数据。
 - node usage-tools.mjs quota <JSON文件> 读取用户提供的 Codex 额度快照。可选 node quota-live.mjs <原生CLI绝对路径> <已有专用CODEX_HOME绝对路径> 通过官方 account/rateLimits/read 查询受支持的实时额度。桥接不会启动登录或调用重置接口。5 小时和每周的使用比例与重置时间属于额度，缺失时返回 unavailable。
 - node usage-tools.mjs balance 用本机环境变量 DEEPSEEK_API_KEY 查询 DeepSeek 官方余额。QQ「查余额」还须设置 QQ_BALANCE=1。未配置、HTTP 失败和数据缺失分别处理。费用估算只用调用者提供的费率，独立于实际余额和观测 token。
-- 微信在本地部署已有接入，公开接入安排在后续版本。
+
+微信 iLink 私聊（默认关闭）
+-------------------------
+
+本机 Agent 运行 node weixin.mjs bind <本地别名> "<显示名>"，将生成的二维码只交给此次部署者本人用微信扫码。绑定仅授权扫码者。凭据保存在安装目录的 data/weixin，请用本机权限限制该目录的访问。
+
+本机 Agent 以 public-codex/weixin/<本地别名> 作为专用 CODEX_HOME 完成 Codex 登录，再运行 node weixin.mjs run <本地别名>。可由进程环境变量 CODEX_CLI_PATH 指定原生 CLI。每个小写别名使用独立工作区、模型登录及会话状态，同时只运行一个进程。强制终止后若遗留 active.lock，确认该别名进程退出后再删除锁文件。保持专用配置干净，禁用第三方 MCP。回合使用只读沙箱，关闭审批和 shell 工具。扫码无需 OpenClaw 或 QQ 应用密钥。
+
+支持扫码者私聊文本、入站 PNG/JPEG 和 UTF-8 TXT，按原会话回复文本。无微信群聊、主动推送、附件回传或远端系统命令。保存游标及最近 2048 条已受理消息 ID。已受理消息和发送失败的回复不自动重跑。面板只展示已绑定账号的显示名。真实微信和 Codex 联调由部署者完成。
+
+扫码与消息采用腾讯官方 iLink 协议。二维码在本机使用随包提供的 qrcode-generator 2.0.4（MIT）绘制。
 
 离线验收
 --------
 
-运行 node --test offline.test.mjs app-server.test.mjs qq-group.test.mjs。测试使用本机回环和离线夹具。
+运行 node --test offline.test.mjs app-server.test.mjs qq-group.test.mjs weixin.test.mjs。测试使用本机回环和离线夹具。

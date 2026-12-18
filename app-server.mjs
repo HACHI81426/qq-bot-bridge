@@ -82,7 +82,7 @@ export function openAppServer({ executable, cwd, home, launch = spawn, onEvent =
   child.on('close', () => { fail(); closeResolve(); });
   onChild?.(child);
   async function initialize() {
-    await request('initialize', { clientInfo: { name: 'qq-bot-bridge', version: '1.2.0-rc.5' },
+    await request('initialize', { clientInfo: { name: 'qq-bot-bridge', version: '1.2.0-rc.6' },
       capabilities: { experimentalApi: false } });
     write({ method: 'initialized' });
   }
@@ -103,7 +103,10 @@ export async function appServerTurn(options) {
   const finished = new Promise((resolve, reject) => { completed = resolve; rejectTurn = reject; });
   void finished.catch(() => {});
   const session = openAppServer({ ...options, onEvent });
-  const lifetime = setTimeout(() => { void session.close(); }, options.timeoutMs);
+  const stop = () => { void session.close(); };
+  const lifetime = setTimeout(stop, options.timeoutMs);
+  options.signal?.addEventListener('abort', stop, { once: true });
+  if (options.signal?.aborted) stop();
   void session.exited.then(() => rejectTurn(Error('App-server ended before turn completion')));
 
   function onEvent(method, params) {
@@ -164,7 +167,7 @@ export async function appServerTurn(options) {
     threadId = thread?.thread?.id;
     if (!identifier(threadId) || (options.resumeId && threadId !== options.resumeId)) throw Error('Thread identity mismatch');
     starting = true;
-    await session.request('turn/start', { threadId, input: textInput(options.prompt), approvalPolicy: 'never',
+    await session.request('turn/start', { threadId, input: options.input ?? textInput(options.prompt), approvalPolicy: 'never',
       sandboxPolicy: { type: 'readOnly', networkAccess: false },
       ...(options.route ? { effort: options.route.effort } : {}) }, result => {
       turnId = result?.turn?.id;
@@ -177,6 +180,7 @@ export async function appServerTurn(options) {
   } finally {
     terminal = true;
     clearTimeout(lifetime);
+    options.signal?.removeEventListener('abort', stop);
     await session.close();
   }
 }
